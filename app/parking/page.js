@@ -2,6 +2,7 @@
 
 import Sidebar from "../components/Sidebar";
 import ParkingMonitor from "../components/ParkingMonitor";
+import AddParkingArea from "../components/AddParkingArea";
 
 export default function ParkingPage(){
 
@@ -17,11 +18,9 @@ return(
 🅿 Parking Management
 </h1>
 
-<div className="app-card">
-
 <ParkingMonitor/>
 
-</div>
+<AddParkingArea/>
 
 </div>
 
