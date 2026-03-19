@@ -1,4 +1,4 @@
-import { ref,onValue } from "firebase/database";
+import { ref, onValue, set } from "firebase/database";
 import { realtimeDb } from "./firebase";
 
 export function listenParking(callback){
@@ -8,5 +8,13 @@ export function listenParking(callback){
   onValue(parkingRef,(snapshot)=>{
     callback(snapshot.val());
   });
+
+}
+
+export async function addParkingArea(parkingId, data){
+
+  const parkingRef = ref(realtimeDb, `parking_live/${parkingId}`);
+
+  await set(parkingRef, data);
 
 }
