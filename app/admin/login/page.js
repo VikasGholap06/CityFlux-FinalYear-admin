@@ -13,6 +13,28 @@ const [loading,setLoading] = useState(false);
 
 const router = useRouter();
 
+function getLoginErrorMessage(error){
+
+if(error?.code === "auth/invalid-credential"){
+return "Invalid admin credentials.";
+}
+
+if(error?.code === "auth/user-not-found"){
+return "No account found for this email.";
+}
+
+if(error?.code === "auth/wrong-password"){
+return "Incorrect password.";
+}
+
+if(error?.code === "auth/invalid-email"){
+return "Please enter a valid email address.";
+}
+
+return "Login failed. Please try again.";
+
+}
+
 async function login(){
 
 try{
@@ -25,11 +47,13 @@ router.push("/dashboard");
 
 }catch(e){
 
-alert("Invalid admin credentials");
+alert(getLoginErrorMessage(e));
 
-}
+} finally {
 
 setLoading(false);
+
+}
 
 }
 

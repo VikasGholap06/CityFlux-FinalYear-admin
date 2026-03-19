@@ -16,6 +16,22 @@ export default function AdminRegister(){
 
   const router = useRouter();
 
+  function getRegisterErrorMessage(error) {
+    if (error?.code === "auth/email-already-in-use") {
+      return "This email is already registered. Please login instead.";
+    }
+
+    if (error?.code === "auth/invalid-email") {
+      return "Please enter a valid email address.";
+    }
+
+    if (error?.code === "auth/weak-password") {
+      return "Password should be at least 6 characters.";
+    }
+
+    return "Admin registration failed. Please try again.";
+  }
+
   async function register(){
 
     if(!name || !email || !phone || !password){
@@ -46,11 +62,10 @@ export default function AdminRegister(){
       router.push("/dashboard");
 
     }catch(e){
-      console.error(e);
-      alert("Admin registration failed");
+      alert(getRegisterErrorMessage(e));
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
   }
 
   return(
