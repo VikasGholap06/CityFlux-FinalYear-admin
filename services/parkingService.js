@@ -1,5 +1,5 @@
-import { ref, onValue } from "firebase/database";
-import { collection, addDoc, getDocs, doc, updateDoc, deleteDoc } from "firebase/firestore";
+import { ref, onValue, set } from "firebase/database";
+import { collection, addDoc, getDocs, doc, setDoc, updateDoc, deleteDoc, GeoPoint } from "firebase/firestore";
 import { realtimeDb, db } from "./firebase";
 
 // Listen to real-time parking status
@@ -11,24 +11,51 @@ export function listenParking(callback) {
   });
 }
 
-// Add new parking area to Firestore
+// Add new parking area to Firestore and Realtime DB
 export async function addParkingArea(parkingData) {
   try {
     const parkingCollection = collection(db, "parking");
-    const docRef = await addDoc(parkingCollection, {
+
+    // Find the next sequential number (demo_parking_01, demo_parking_02, ...)
+    const snapshot = await getDocs(parkingCollection);
+    let maxNum = 0;
+    snapshot.docs.forEach((d) => {
+      const match = d.id.match(/^demo_parking_(\d+)$/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (num > maxNum) maxNum = num;
+      }
+    });
+    const nextNum = String(maxNum + 1).padStart(2, "0");
+    const newId = `demo_parking_${nextNum}`;
+
+    // Save to Firestore with the sequential custom ID
+    const parkingDoc = doc(db, "parking", newId);
+    await setDoc(parkingDoc, {
       address: parkingData.address,
-      totalSlots: parkingData.totalSlots,
+      availableSlots: parkingData.availableSlots,
+      isLegal: parkingData.isLegal,
+      location: new GeoPoint(parkingData.location[0], parkingData.location[1]),
+      totalSlots: parkingData.totalSlots
+    });
+
+    // Also write to Realtime DB under parking_live/<newId>
+    const realtimeRef = ref(realtimeDb, `parking_live/${newId}`);
+    await set(realtimeRef, {
+      address: parkingData.address,
       availableSlots: parkingData.availableSlots,
       isLegal: parkingData.isLegal,
       location: parkingData.location,
-      createdAt: new Date().toISOString()
+      totalSlots: parkingData.totalSlots
     });
-    return docRef.id;
+
+    return newId;
   } catch (error) {
     console.error("Error adding parking area:", error);
     throw error;
   }
 }
+
 
 // Get all parking areas from Firestore
 export async function getAllParkingAreas() {
