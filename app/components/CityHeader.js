@@ -7,7 +7,7 @@ export default function CityHeader(){
     <div className="bg-slate-900 text-white p-4 rounded-xl shadow flex justify-between items-center">
 
       <h1 className="text-2xl font-bold">
-        CityFlux • Solapur Control Center
+        Chh. Sambhaji Nagar • Smart City Control Center
       </h1>
 
       <div className="flex gap-6 text-sm">

@@ -1,5 +1,5 @@
 import { ref, onValue } from "firebase/database";
-import { collection, addDoc, getDocs, doc, updateDoc, deleteDoc } from "firebase/firestore";
+import { collection, addDoc, getDocs, doc, updateDoc, deleteDoc, GeoPoint, onSnapshot, serverTimestamp } from "firebase/firestore";
 import { realtimeDb, db } from "./firebase";
 
 // Listen to real-time parking status
@@ -11,17 +11,62 @@ export function listenParking(callback) {
   });
 }
 
+// Listen to real-time parking updates from Firestore
+export function listenParkingAreas(callback) {
+  const parkingCollection = collection(db, "parking");
+  
+  return onSnapshot(parkingCollection, (snapshot) => {
+    const parkingAreas = snapshot.docs.map(doc => {
+      const data = doc.data();
+      
+      // Convert GeoPoint to array
+      let locationArray = null;
+      if (data.location) {
+        if (data.location.latitude !== undefined && data.location.longitude !== undefined) {
+          locationArray = [data.location.latitude, data.location.longitude];
+        } else if (Array.isArray(data.location)) {
+          locationArray = data.location;
+        }
+      }
+      
+      return {
+        id: doc.id,
+        ...data,
+        location: locationArray
+      };
+    });
+    
+    callback(parkingAreas);
+  });
+}
+
 // Add new parking area to Firestore
+// Matches existing structure + new fields: parkingType, vehicleTypes, ratePerHour, etc.
 export async function addParkingArea(parkingData) {
   try {
     const parkingCollection = collection(db, "parking");
+    
+    // Create GeoPoint from latitude/longitude array - matching existing Firebase structure
+    const geoPoint = new GeoPoint(parkingData.location[0], parkingData.location[1]);
+    
     const docRef = await addDoc(parkingCollection, {
+      // Existing fields (required for Police/Citizen app compatibility)
       address: parkingData.address,
       totalSlots: parkingData.totalSlots,
       availableSlots: parkingData.availableSlots,
       isLegal: parkingData.isLegal,
-      location: parkingData.location,
-      createdAt: new Date().toISOString()
+      location: geoPoint,
+      
+      // New fields (admin dashboard enhancements)
+      parkingType: parkingData.parkingType || "free", // "free" or "paid"
+      vehicleTypes: parkingData.vehicleTypes || ["car"], // Array of allowed types
+      ratePerHour: parkingData.ratePerHour || 0, // Rate in INR (0 for free)
+      minDuration: parkingData.minDuration || 30, // Minutes
+      maxDuration: parkingData.maxDuration || 480, // Minutes
+      
+      // Tracking fields
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
     });
     return docRef.id;
   } catch (error) {
@@ -35,10 +80,38 @@ export async function getAllParkingAreas() {
   try {
     const parkingCollection = collection(db, "parking");
     const snapshot = await getDocs(parkingCollection);
-    return snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
+    return snapshot.docs.map(doc => {
+      const data = doc.data();
+      
+      // Convert GeoPoint back to array for UI compatibility
+      let locationArray = null;
+      if (data.location) {
+        if (data.location.latitude !== undefined && data.location.longitude !== undefined) {
+          // GeoPoint format
+          locationArray = [data.location.latitude, data.location.longitude];
+        } else if (Array.isArray(data.location)) {
+          // Already an array
+          locationArray = data.location;
+        }
+      }
+      
+      return {
+        id: doc.id,
+        address: data.address,
+        totalSlots: data.totalSlots,
+        availableSlots: data.availableSlots,
+        isLegal: data.isLegal,
+        location: locationArray,
+        // New fields with defaults for backward compatibility
+        parkingType: data.parkingType || "free",
+        vehicleTypes: data.vehicleTypes || ["car"],
+        ratePerHour: data.ratePerHour || 0,
+        minDuration: data.minDuration || 30,
+        maxDuration: data.maxDuration || 480,
+        createdAt: data.createdAt,
+        updatedAt: data.updatedAt
+      };
+    });
   } catch (error) {
     console.error("Error getting parking areas:", error);
     throw error;
@@ -49,9 +122,63 @@ export async function getAllParkingAreas() {
 export async function updateParkingArea(parkingId, updates) {
   try {
     const parkingDoc = doc(db, "parking", parkingId);
+    
+    // If location is being updated, convert to GeoPoint
+    if (updates.location && Array.isArray(updates.location)) {
+      updates.location = new GeoPoint(updates.location[0], updates.location[1]);
+    }
+    
+    // Add updated timestamp
+    updates.updatedAt = serverTimestamp();
+    
     await updateDoc(parkingDoc, updates);
   } catch (error) {
     console.error("Error updating parking area:", error);
+    throw error;
+  }
+}
+
+// Update available slots (called when citizen parks or leaves)
+// This enables automatic slot updates when citizen leaves early
+export async function updateParkingSlots(parkingId, availableSlots) {
+  try {
+    const parkingDoc = doc(db, "parking", parkingId);
+    await updateDoc(parkingDoc, {
+      availableSlots: availableSlots,
+      updatedAt: serverTimestamp()
+    });
+  } catch (error) {
+    console.error("Error updating parking slots:", error);
+    throw error;
+  }
+}
+
+// Increment available slots (citizen left parking)
+export async function incrementAvailableSlots(parkingId) {
+  try {
+    const parkingAreas = await getAllParkingAreas();
+    const parking = parkingAreas.find(p => p.id === parkingId);
+    
+    if (parking && parking.availableSlots < parking.totalSlots) {
+      await updateParkingSlots(parkingId, parking.availableSlots + 1);
+    }
+  } catch (error) {
+    console.error("Error incrementing slots:", error);
+    throw error;
+  }
+}
+
+// Decrement available slots (citizen parked)
+export async function decrementAvailableSlots(parkingId) {
+  try {
+    const parkingAreas = await getAllParkingAreas();
+    const parking = parkingAreas.find(p => p.id === parkingId);
+    
+    if (parking && parking.availableSlots > 0) {
+      await updateParkingSlots(parkingId, parking.availableSlots - 1);
+    }
+  } catch (error) {
+    console.error("Error decrementing slots:", error);
     throw error;
   }
 }

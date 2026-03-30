@@ -1,0 +1,24 @@
+# CityFlux Real-Time Camera Server Dependencies v3.0
+# Install: pip install -r requirements.txt
+
+# Web Framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+
+# Image Processing & AI
+opencv-python>=4.9.0
+numpy>=1.21.0
+Pillow>=10.0.0
+
+# YOLOv8 for accurate vehicle detection
+ultralytics>=8.0.0
+
+# Async & WebSocket support
+websockets>=12.0
+python-multipart>=0.0.6
+
+# HTTP Client for Firebase REST API
+httpx>=0.25.0
+
+# SSL certificate generation
+cryptography>=41.0.0

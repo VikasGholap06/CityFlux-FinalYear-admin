@@ -1,0 +1,20 @@
+// ═══════════════════════════════════════════════════════════
+// 🅿️ PARKING COLLECTION - UPDATED FOR CAMERA SYSTEM
+// - Public can read parking data (availability should be public)
+// - Camera system can update availableSlots field
+// - Only Traffic Police or Admin can modify other parking data
+// ═══════════════════════════════════════════════════════════
+match /parking/{parkingId} {
+  // Anyone can read parking data (public information)
+  allow read: if true;
+  
+  // Camera system can update only specific fields (availableSlots, cameraConnected, lastCameraUpdate)
+  allow update: if request.resource.data.diff(resource.data).affectedKeys()
+    .hasOnly(['availableSlots', 'cameraConnected', 'lastCameraUpdate']);
+  
+  // Police/Admin can create new parking or do full updates
+  allow create, delete: if isAuthenticated() && (isPolice() || isAdmin());
+  
+  // Police/Admin can update any field
+  allow update: if isAuthenticated() && (isPolice() || isAdmin());
+}

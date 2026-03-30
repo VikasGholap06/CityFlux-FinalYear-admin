@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "setup": "node create-dirs.js && npm install"
   },
   "dependencies": {
     "firebase": "^12.10.0",
@@ -14,6 +15,7 @@
     "leaflet-defaulticon-compatibility": "^0.1.2",
     "lucide-react": "^0.577.0",
     "next": "^16.2.0",
+    "openai": "^4.70.0",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-leaflet": "^5.0.0",

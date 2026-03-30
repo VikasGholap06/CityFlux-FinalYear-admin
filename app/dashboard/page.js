@@ -13,6 +13,7 @@ import ParkingMonitor from "../components/ParkingMonitor";
 import ReportsChart from "../components/ReportsChart";
 import ReportsTable from "../components/ReportsTable";
 import AlertSender from "../components/AlertSender";
+import AIChat from "../components/AIChat";
 
 import { listenReports } from "../../services/reportService";
 
@@ -166,7 +167,7 @@ Hello, {adminName} 👋
 </h1>
 
 <p className="text-gray-500">
-Solapur Smart City Control Panel
+Chh. Sambhaji Nagar Smart City Control Panel
 </p>
 
 </div>
@@ -200,7 +201,7 @@ Logout
 {/* TITLE */}
 
 <h1 className="text-4xl font-bold mb-10 text-blue-600">
-CityFlux • Solapur Command Center
+Chh. Sambhaji Nagar • Command Center
 </h1>
 
 
@@ -240,7 +241,7 @@ CityFlux • Solapur Command Center
 <div className="app-card">
 
 <h2 className="section-title">
-🗺 Smart City Map • Solapur
+🗺 Smart City Map • Sambhaji Nagar
 </h2>
 
 <CityMap/>
@@ -315,6 +316,8 @@ CityFlux • Solapur Command Center
 
 </div>
 
+{/* AI CHAT ASSISTANT */}
+<AIChat/>
 
 </div>
 
