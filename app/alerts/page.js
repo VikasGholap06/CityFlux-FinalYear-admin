@@ -8,10 +8,12 @@ import { useRouter } from "next/navigation";
 import Sidebar from "../components/Sidebar";
 import AlertBroadcaster from "../components/AlertBroadcaster";
 import AIChat from "../components/AIChat";
+import ViolationsList from "../components/ViolationsList";
 
 export default function AlertsPage(){
 
 const [loading, setLoading] = useState(true);
+const [activeTab, setActiveTab] = useState("violations"); // "violations" or "broadcast"
 const router = useRouter();
 
 useEffect(() => {
@@ -42,15 +44,46 @@ return(
 <div className="flex-1 p-10">
 
 <div className="mb-6">
-  <h1 className="text-2xl font-bold text-gray-800">
-    🚨 Emergency Alert Broadcasting
+  <h1 className="text-2xl font-bold text-gray-800 flex items-center gap-3">
+    🚨 Violations & Alerts
+    <span className="px-3 py-1 bg-red-100 text-red-600 text-sm font-medium rounded-full">
+      AI Powered
+    </span>
   </h1>
   <p className="text-gray-500">
-    Send push notifications to citizens and traffic police via Firebase Cloud Messaging
+    Automatic parking violations detected by AI camera system and emergency alert broadcasting
   </p>
 </div>
 
-<AlertBroadcaster/>
+{/* Tabs */}
+<div className="flex gap-2 mb-6">
+  <button
+    onClick={() => setActiveTab("violations")}
+    className={`px-4 py-2 rounded-lg font-medium transition ${
+      activeTab === "violations"
+        ? "bg-red-500 text-white"
+        : "bg-white text-gray-600 hover:bg-gray-100 border"
+    }`}
+  >
+    🚫 Parking Violations
+  </button>
+  <button
+    onClick={() => setActiveTab("broadcast")}
+    className={`px-4 py-2 rounded-lg font-medium transition ${
+      activeTab === "broadcast"
+        ? "bg-blue-500 text-white"
+        : "bg-white text-gray-600 hover:bg-gray-100 border"
+    }`}
+  >
+    📢 Alert Broadcasting
+  </button>
+</div>
+
+{activeTab === "violations" ? (
+  <ViolationsList />
+) : (
+  <AlertBroadcaster />
+)}
 
 </div>
 

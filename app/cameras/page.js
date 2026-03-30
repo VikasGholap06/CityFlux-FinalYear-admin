@@ -40,10 +40,10 @@ export default function CamerasPage() {
         {/* Header */}
         <div className="mb-6">
           <h1 className="text-2xl font-bold text-gray-800">
-            📹 Camera Surveillance System
+            🅿 Parking Area Live Cameras
           </h1>
           <p className="text-gray-500">
-            Live camera feeds with OpenCV-powered parking detection
+            Live camera feeds from parking areas with AI-powered vehicle detection
           </p>
         </div>
 

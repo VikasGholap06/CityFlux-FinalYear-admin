@@ -13,6 +13,9 @@ Pillow>=10.0.0
 # YOLOv8 for accurate vehicle detection
 ultralytics>=8.0.0
 
+# EasyOCR for number plate detection (optional but recommended)
+easyocr>=1.7.0
+
 # Async & WebSocket support
 websockets>=12.0
 python-multipart>=0.0.6

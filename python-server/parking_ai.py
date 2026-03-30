@@ -8,19 +8,25 @@ Features:
 - Live video streaming with AI overlay
 - Firebase real-time sync
 - Mobile camera support via WebSocket
+- 🚨 VIOLATION DETECTION: Over-capacity, illegal parking
+- 🔤 NUMBER PLATE RECOGNITION: Using EasyOCR
 
 This is designed to IMPRESS JUDGES with:
 1. Accurate vehicle detection (cars, bikes, trucks)
 2. Real-time slot availability calculation
 3. Professional AI overlay with stats
 4. Smooth video streaming
+5. Automatic violation detection and reporting
 """
 
 import cv2
 import numpy as np
 from datetime import datetime
-from typing import List, Dict, Tuple
+from typing import List, Dict, Tuple, Optional
 import base64
+import re
+import httpx
+import asyncio
 
 # Try to import YOLO
 YOLO_AVAILABLE = False
@@ -31,6 +37,15 @@ try:
 except ImportError:
     print("⚠️ YOLOv8 not available. Install with: pip install ultralytics")
 
+# Try to import EasyOCR for number plate detection
+OCR_AVAILABLE = False
+try:
+    import easyocr
+    OCR_AVAILABLE = True
+    print("✅ EasyOCR loaded successfully!")
+except ImportError:
+    print("⚠️ EasyOCR not available. Install with: pip install easyocr")
+
 # COCO Vehicle Classes
 VEHICLE_CLASSES = {
     2: ('car', (0, 255, 0)),        # Green
@@ -38,6 +53,26 @@ VEHICLE_CLASSES = {
     5: ('bus', (255, 0, 255)),       # Magenta
     7: ('truck', (0, 165, 255)),     # Orange
     1: ('bicycle', (255, 255, 0)),   # Cyan
+}
+
+# Firebase Config for Violations
+FIREBASE_CONFIG = {
+    "apiKey": "AIzaSyBJX0hmi01TiQuSt0ZouAdoq1wFOz8g2mo",
+    "projectId": "cityflux-1adab",
+    "storageBucket": "cityflux-1adab.firebasestorage.app"
+}
+FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_CONFIG['projectId']}/databases/(default)/documents"
+
+# Violation Types
+VIOLATION_TYPES = {
+    "over_capacity": {"name": "Over Capacity Parking", "fine": 500, "action": "fine"},
+    "illegal_parking": {"name": "Illegal Parking", "fine": 500, "action": "warning"},
+    "no_parking": {"name": "No Parking Zone", "fine": 1000, "action": "fine"},
+    "double_parking": {"name": "Double Parking", "fine": 750, "action": "warning"},
+    "handicap_zone": {"name": "Handicap Zone Violation", "fine": 2000, "action": "fine"},
+    "fire_hydrant": {"name": "Near Fire Hydrant", "fine": 1500, "action": "tow"},
+    "expired_meter": {"name": "Expired Meter", "fine": 300, "action": "warning"},
+    "unauthorized": {"name": "Unauthorized Parking", "fine": 500, "action": "warning"},
 }
 
 
@@ -355,6 +390,10 @@ class ParkingAIDetector:
         available = max(0, total_slots - occupied) if total_slots > 0 else 0
         occupancy_rate = round((occupied / total_slots) * 100) if total_slots > 0 else 0
         
+        # Check for over-capacity violation
+        is_violation = total_vehicles > total_slots if total_slots > 0 else False
+        over_count = max(0, total_vehicles - total_slots) if total_slots > 0 else 0
+        
         stats = {
             'vehicle_count': total_vehicles,
             'occupied': occupied,
@@ -364,7 +403,9 @@ class ParkingAIDetector:
             'vehicle_counts': vehicle_counts,
             'detections': detections,
             'ai_method': 'yolov8' if self.use_yolo else 'opencv',
-            'timestamp': datetime.now().isoformat()
+            'timestamp': datetime.now().isoformat(),
+            'is_violation': is_violation,
+            'over_count': over_count
         }
         
         # Encode to JPEG
@@ -374,8 +415,193 @@ class ParkingAIDetector:
         return stats, final_frame, jpeg_bytes
 
 
-# Global detector instance
+class ViolationDetector:
+    """
+    🚨 Parking Violation Detection System
+    Detects over-capacity parking and triggers violations
+    """
+    
+    def __init__(self):
+        self.ocr_reader = None
+        self.recent_violations = {}  # Track recent violations to avoid duplicates
+        self.violation_cooldown = 60 * 60  # 1 hour cooldown between violations for same parking
+        
+        # Initialize OCR for number plate detection
+        if OCR_AVAILABLE:
+            try:
+                print("🔄 Loading EasyOCR for number plate detection...")
+                self.ocr_reader = easyocr.Reader(['en'], gpu=False)
+                print("✅ EasyOCR ready for number plate detection!")
+            except Exception as e:
+                print(f"⚠️ EasyOCR init error: {e}")
+    
+    def detect_number_plate(self, frame: np.ndarray, detection: Dict) -> Optional[str]:
+        """
+        Detect number plate from a vehicle detection region
+        """
+        if not self.ocr_reader:
+            return None
+        
+        try:
+            bbox = detection.get('bbox', [])
+            if len(bbox) != 4:
+                return None
+            
+            x, y, w, h = bbox
+            # Extract vehicle region (bottom portion for plates)
+            plate_region_y = int(y + h * 0.5)
+            plate_region = frame[plate_region_y:y+h, x:x+w]
+            
+            if plate_region.size == 0:
+                return None
+            
+            # Convert to grayscale and enhance
+            gray = cv2.cvtColor(plate_region, cv2.COLOR_BGR2GRAY)
+            gray = cv2.bilateralFilter(gray, 11, 17, 17)
+            
+            # Run OCR
+            results = self.ocr_reader.readtext(gray)
+            
+            # Filter for plate-like patterns (alphanumeric, 4-12 chars)
+            plate_pattern = re.compile(r'^[A-Z0-9]{2,4}[\s-]?[A-Z0-9]{1,4}[\s-]?[A-Z0-9]{1,4}$', re.IGNORECASE)
+            
+            for (bbox_result, text, conf) in results:
+                cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                if len(cleaned) >= 4 and len(cleaned) <= 12 and conf > 0.3:
+                    # Format Indian plate style
+                    if len(cleaned) >= 9:
+                        formatted = f"{cleaned[:2]} {cleaned[2:4]} {cleaned[4:6]} {cleaned[6:]}"
+                    else:
+                        formatted = cleaned
+                    return formatted
+            
+            return None
+            
+        except Exception as e:
+            print(f"⚠️ OCR error: {e}")
+            return None
+    
+    def check_over_capacity(self, stats: Dict, parking_info: Dict) -> Optional[Dict]:
+        """
+        Check if parking is over capacity and create violation
+        """
+        total_slots = parking_info.get('totalSlots', 0)
+        vehicle_count = stats.get('vehicle_count', 0)
+        
+        if total_slots <= 0:
+            return None
+        
+        if vehicle_count > total_slots:
+            parking_id = parking_info.get('id', '')
+            
+            # Check cooldown
+            last_violation_time = self.recent_violations.get(parking_id, 0)
+            current_time = datetime.now().timestamp()
+            
+            if current_time - last_violation_time < self.violation_cooldown:
+                return None  # Still in cooldown
+            
+            # Record violation
+            self.recent_violations[parking_id] = current_time
+            
+            over_count = vehicle_count - total_slots
+            
+            violation = {
+                "violationType": "over_capacity",
+                "actionType": "fine",
+                "fineAmount": 500 * over_count,  # ₹500 per extra vehicle
+                "description": f"Parking capacity exceeded: {vehicle_count} vehicles parked in {total_slots}-slot area. {over_count} extra vehicle(s) detected.",
+                "parkingAreaId": parking_id,
+                "parkingAreaName": parking_info.get('name', ''),
+                "address": parking_info.get('address', ''),
+                "latitude": parking_info.get('latitude', 0),
+                "longitude": parking_info.get('longitude', 0),
+                "totalSlots": total_slots,
+                "detectedVehicles": vehicle_count,
+                "overCount": over_count,
+                "status": "Active",
+                "officerId": "SYSTEM_AI",
+                "note": "Automatically detected by AI camera system",
+                "timestamp": datetime.now().isoformat()
+            }
+            
+            return violation
+        
+        return None
+    
+    def capture_evidence(self, frame: np.ndarray) -> str:
+        """
+        Capture and encode frame as evidence
+        Returns base64 encoded JPEG
+        """
+        try:
+            # Add timestamp overlay
+            output = frame.copy()
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cv2.putText(output, f"VIOLATION EVIDENCE - {timestamp}", 
+                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+            cv2.putText(output, "CITYFLUX AI PARKING SYSTEM", 
+                       (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+            # Encode to base64
+            _, buffer = cv2.imencode('.jpg', output, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            b64_image = base64.b64encode(buffer).decode('utf-8')
+            
+            return f"data:image/jpeg;base64,{b64_image}"
+        except Exception as e:
+            print(f"⚠️ Evidence capture error: {e}")
+            return ""
+
+
+async def upload_violation_to_firebase(violation: Dict, evidence_b64: str = "") -> bool:
+    """
+    Upload violation to Firebase Firestore
+    """
+    try:
+        # Prepare Firestore document
+        doc_data = {
+            "fields": {
+                "actionType": {"stringValue": violation.get("actionType", "warning")},
+                "address": {"stringValue": violation.get("address", "")},
+                "description": {"stringValue": violation.get("description", "")},
+                "fineAmount": {"integerValue": str(violation.get("fineAmount", 0))},
+                "imageUrl": {"stringValue": evidence_b64[:500] if evidence_b64 else ""},  # Store first 500 chars
+                "latitude": {"doubleValue": violation.get("latitude", 0)},
+                "longitude": {"doubleValue": violation.get("longitude", 0)},
+                "note": {"stringValue": violation.get("note", "")},
+                "officerId": {"stringValue": violation.get("officerId", "SYSTEM_AI")},
+                "status": {"stringValue": violation.get("status", "Active")},
+                "vehicleInfo": {"stringValue": violation.get("vehicleInfo", "Unknown")},
+                "violationType": {"stringValue": violation.get("violationType", "illegal_parking")},
+                "parkingAreaId": {"stringValue": violation.get("parkingAreaId", "")},
+                "parkingAreaName": {"stringValue": violation.get("parkingAreaName", "")},
+                "totalSlots": {"integerValue": str(violation.get("totalSlots", 0))},
+                "detectedVehicles": {"integerValue": str(violation.get("detectedVehicles", 0))},
+                "detectionMethod": {"stringValue": "AI_CAMERA"},
+            }
+        }
+        
+        url = f"{FIRESTORE_URL}/parking_violations?key={FIREBASE_CONFIG['apiKey']}"
+        
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(url, json=doc_data)
+            
+            if response.status_code in [200, 201]:
+                print(f"✅ Violation uploaded to Firebase!")
+                return True
+            else:
+                print(f"❌ Firebase upload failed: {response.status_code}")
+                print(f"Response: {response.text}")
+                return False
+                
+    except Exception as e:
+        print(f"❌ Firebase upload error: {e}")
+        return False
+
+
+# Global instances
 parking_detector = None
+violation_detector = None
 
 def get_detector() -> ParkingAIDetector:
     """Get or create the global detector instance"""
@@ -383,6 +609,13 @@ def get_detector() -> ParkingAIDetector:
     if parking_detector is None:
         parking_detector = ParkingAIDetector()
     return parking_detector
+
+def get_violation_detector() -> ViolationDetector:
+    """Get or create the global violation detector instance"""
+    global violation_detector
+    if violation_detector is None:
+        violation_detector = ViolationDetector()
+    return violation_detector
 
 
 if __name__ == "__main__":

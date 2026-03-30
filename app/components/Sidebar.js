@@ -11,7 +11,8 @@ import {
   Bell,
   Camera,
   Bot,
-  LogOut
+  LogOut,
+  AlertTriangle
 } from "lucide-react";
 
 export default function Sidebar(){
@@ -20,11 +21,10 @@ const pathname = usePathname();
 
 const menuItems = [
   { href: "/dashboard", icon: LayoutDashboard, label: "Dashboard" },
-  { href: "/traffic", icon: TrafficCone, label: "Traffic" },
   { href: "/parking", icon: ParkingCircle, label: "Parking" },
-  { href: "/cameras", icon: Camera, label: "Cameras", badge: "NEW" },
+  { href: "/cameras", icon: Camera, label: "Parking Live", badge: "LIVE" },
+  { href: "/alerts", icon: AlertTriangle, label: "Violations", badge: "AI" },
   { href: "/reports", icon: MapPin, label: "Reports" },
-  { href: "/alerts", icon: Bell, label: "Alerts" },
 ];
 
 return(

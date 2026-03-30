@@ -494,6 +494,10 @@ connected_cameras: Dict[str, WebSocket] = {}
 latest_frames: Dict[str, bytes] = {}
 parking_data: Dict[str, dict] = {}
 
+# Violation Detector
+from parking_ai import ViolationDetector, upload_violation_to_firebase
+violation_detector = ViolationDetector()
+
 # Default parking info
 DEFAULT_PARKING = {
     "id": "main_parking",
@@ -1198,6 +1202,48 @@ async def camera_websocket_with_parking(websocket: WebSocket, parking_id: str):
                         
                         latest_frames[parking_id] = buffer.tobytes()
                         
+                        # Check for violations (over-capacity)
+                        is_violation = len(detections) > total_slots if total_slots > 0 else False
+                        over_count = max(0, len(detections) - total_slots) if total_slots > 0 else 0
+                        violation_data = None
+                        
+                        if is_violation:
+                            # Get parking info for violation
+                            parking_info = {
+                                "id": parking_id,
+                                "name": parking_name,
+                                "address": current_parking.get("address", ""),
+                                "latitude": current_parking.get("latitude", 0),
+                                "longitude": current_parking.get("longitude", 0),
+                                "totalSlots": total_slots
+                            }
+                            
+                            stats = {
+                                "vehicle_count": len(detections),
+                                "total_slots": total_slots
+                            }
+                            
+                            violation = violation_detector.check_over_capacity(stats, parking_info)
+                            
+                            if violation:
+                                print(f"🚨 VIOLATION DETECTED: {parking_name} - {len(detections)} vehicles in {total_slots} slots!")
+                                
+                                # Capture evidence frame
+                                evidence_b64 = violation_detector.capture_evidence(processed_frame)
+                                
+                                # Try to detect number plates for extra vehicles
+                                if len(detections) > total_slots:
+                                    extra_vehicle = detections[-1]  # Last detected vehicle
+                                    plate = violation_detector.detect_number_plate(frame, extra_vehicle)
+                                    if plate:
+                                        violation["vehicleInfo"] = plate
+                                        print(f"📝 Number plate detected: {plate}")
+                                
+                                # Upload to Firebase
+                                asyncio.create_task(upload_violation_to_firebase(violation, evidence_b64))
+                                
+                                violation_data = violation
+                        
                         response_data = {
                             "parking_id": parking_id,
                             "parking_name": parking_name,
@@ -1210,7 +1256,10 @@ async def camera_websocket_with_parking(websocket: WebSocket, parking_id: str):
                             "detections": detections,
                             "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
                             "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
-                            "timestamp": datetime.now().isoformat()
+                            "timestamp": datetime.now().isoformat(),
+                            "is_violation": is_violation,
+                            "over_count": over_count,
+                            "violation": violation_data
                         }
                         
                         # Send to mobile

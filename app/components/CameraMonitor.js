@@ -28,8 +28,8 @@ import {
   ExternalLink
 } from "lucide-react";
 
-// Python Server URL
-const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "http://localhost:8000";
+// Python Server URL - Use HTTPS since server runs with SSL
+const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "https://localhost:8000";
 
 // AI Detection Overlay Component
 function AIDetectionOverlay({ parkingData, cameraConnected = false, isLarge = false }) {
@@ -504,34 +504,85 @@ function RealCameraFeed({ streamUrl, camera, parkingData, isLarge = false }) {
   );
 }
 
+// Violation Alert Component
+function ViolationAlertBanner({ violation, onClose }) {
+  if (!violation) return null;
+  
+  return (
+    <div className="fixed top-4 right-4 z-50 animate-pulse">
+      <div className="bg-red-600 text-white p-4 rounded-lg shadow-2xl border-2 border-red-400 max-w-md">
+        <div className="flex items-start justify-between">
+          <div className="flex items-center gap-3">
+            <div className="bg-white/20 p-2 rounded-full">
+              <AlertTriangle className="w-6 h-6 text-white animate-bounce" />
+            </div>
+            <div>
+              <h3 className="font-bold text-lg">🚨 PARKING VIOLATION DETECTED!</h3>
+              <p className="text-red-100 text-sm mt-1">{violation.parkingName}</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="text-white/80 hover:text-white">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        
+        <div className="mt-3 bg-red-700/50 rounded-lg p-3">
+          <div className="grid grid-cols-2 gap-2 text-sm">
+            <div>
+              <span className="text-red-200">Vehicles Detected:</span>
+              <span className="ml-2 font-bold text-2xl">{violation.vehicleCount}</span>
+            </div>
+            <div>
+              <span className="text-red-200">Total Slots:</span>
+              <span className="ml-2 font-bold text-2xl">{violation.totalSlots}</span>
+            </div>
+          </div>
+          <div className="mt-2 pt-2 border-t border-red-500">
+            <span className="text-red-200">Over Capacity:</span>
+            <span className="ml-2 font-bold text-yellow-300 text-xl">+{violation.overCount} vehicles</span>
+          </div>
+        </div>
+        
+        <div className="mt-3 flex items-center justify-between text-xs text-red-200">
+          <span>Auto-detected by AI Camera System</span>
+          <span>Fine: ₹{(violation.overCount || 1) * 500}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function CameraMonitor() {
   const [parkingAreas, setParkingAreas] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedCamera, setSelectedCamera] = useState(null);
-  const [filter, setFilter] = useState("all");
   const [viewMode, setViewMode] = useState("grid"); // grid or list
+  const [activeTab, setActiveTab] = useState("cameras"); // "cameras" or "slots"
   const [wsConnected, setWsConnected] = useState(false);
   const [cameraStatus, setCameraStatus] = useState({}); // Track which cameras have mobile connected
+  const [violationAlert, setViolationAlert] = useState(null); // Track active violation alert
   const wsRef = useRef(null);
 
-  // Static traffic cameras
-  const staticCameras = [
-    { id: "CAM001", name: "Station Road Junction", type: "traffic", status: "online", location: { lat: 19.8762, lng: 75.3433 } },
-    { id: "CAM002", name: "Kranti Chowk", type: "traffic", status: "online", location: { lat: 19.8755, lng: 75.3512 } },
-    { id: "CAM003", name: "Cidco Bus Stand", type: "surveillance", status: "online", location: { lat: 19.8823, lng: 75.3421 } },
-    { id: "CAM004", name: "Mondha Market", type: "surveillance", status: "online", location: { lat: 19.8645, lng: 75.3389 } },
-    { id: "CAM005", name: "Airport Road", type: "traffic", status: "online", location: { lat: 19.8534, lng: 75.3912 } },
-  ];
+  // Auto-dismiss violation alert after 10 seconds
+  useEffect(() => {
+    if (violationAlert) {
+      const timer = setTimeout(() => setViolationAlert(null), 10000);
+      return () => clearTimeout(timer);
+    }
+  }, [violationAlert]);
+
+  // Removed static traffic and surveillance cameras - showing only parking cameras
 
   // Connect to Python server WebSocket for real-time updates
   useEffect(() => {
     const connectWebSocket = () => {
       try {
         const wsUrl = CAMERA_SERVER_URL.replace('http', 'ws').replace('https', 'wss') + '/ws/dashboard';
+        console.log('🔌 Connecting to WebSocket:', wsUrl);
         const ws = new WebSocket(wsUrl);
         
         ws.onopen = () => {
-          console.log('🔌 Connected to Camera Server WebSocket');
+          console.log('✅ Connected to Camera Server WebSocket');
           setWsConnected(true);
         };
         
@@ -544,9 +595,23 @@ export default function CameraMonitor() {
               console.log('📊 Received initial parking data:', data.parking_lots?.length);
             } else if (data.type === 'parking_update') {
               // Real-time update from mobile camera
-              console.log('🚗 Parking update:', data.parking_id, 'Vehicles:', data.data?.vehicle_count);
-              
               const updateData = data.data || {};
+              console.log('🚗 Parking update:', data.parking_id, 'Vehicles:', updateData.vehicle_count, 'Has Frame:', !!updateData.processed_frame);
+              
+              // Check for violations
+              if (updateData.is_violation) {
+                console.log('🚨 VIOLATION DETECTED:', data.parking_id, 'Over:', updateData.over_count);
+                // Show violation alert
+                setViolationAlert({
+                  parkingId: data.parking_id,
+                  parkingName: updateData.parking_name || data.parking_id,
+                  vehicleCount: updateData.vehicle_count,
+                  totalSlots: updateData.total_slots,
+                  overCount: updateData.over_count,
+                  timestamp: updateData.timestamp,
+                  violation: updateData.violation
+                });
+              }
               
               // Update camera status with full detection data
               setCameraStatus(prev => ({
@@ -561,10 +626,12 @@ export default function CameraMonitor() {
                   occupancyRate: updateData.occupancy_rate || 0,
                   slots: updateData.slots || [],
                   detections: updateData.detections || [],
-                  processedFrame: updateData.processed_frame || null,
+                  processedFrame: updateData.processed_frame || null, // Keep snake_case from server
                   ai_method: updateData.ai_method || 'AI',
                   vehicleCounts: updateData.vehicle_counts || {},
-                  timestamp: updateData.timestamp
+                  timestamp: updateData.timestamp,
+                  isViolation: updateData.is_violation || false,
+                  overCount: updateData.over_count || 0
                 }
               }));
               
@@ -649,9 +716,8 @@ export default function CameraMonitor() {
     return () => unsubscribe();
   }, []);
 
-  // Combine static cameras with parking cameras
+  // Show only parking cameras (grouped by parking area)
   const allCameras = [
-    ...staticCameras,
     ...parkingAreas.map(area => {
       const realTimeInfo = cameraStatus[area.id];
       return {
@@ -675,10 +741,8 @@ export default function CameraMonitor() {
     })
   ];
 
-  // Filter cameras
-  const filteredCameras = filter === "all" 
-    ? allCameras 
-    : allCameras.filter(c => c.type === filter);
+  // Show only parking cameras (no filtering needed)
+  const filteredCameras = allCameras;
 
   // Calculate stats
   const connectedCameras = Object.values(cameraStatus).filter(s => s.cameraConnected).length;
@@ -687,8 +751,6 @@ export default function CameraMonitor() {
     online: allCameras.filter(c => c.status === "online").length,
     offline: allCameras.filter(c => c.status === "offline").length,
     parking: parkingAreas.length,
-    traffic: staticCameras.filter(c => c.type === "traffic").length,
-    surveillance: staticCameras.filter(c => c.type === "surveillance").length,
     camerasConnected: connectedCameras
   };
 
@@ -696,14 +758,6 @@ export default function CameraMonitor() {
     totalSlots: parkingAreas.reduce((sum, a) => sum + (a.totalSlots || 0), 0),
     available: parkingAreas.reduce((sum, a) => sum + (a.availableSlots || 0), 0),
     occupied: parkingAreas.reduce((sum, a) => sum + ((a.totalSlots || 0) - (a.availableSlots || 0)), 0),
-  };
-
-  const getTypeIcon = (type) => {
-    switch (type) {
-      case "traffic": return <Camera className="w-4 h-4" />;
-      case "parking": return <ParkingCircle className="w-4 h-4" />;
-      default: return <Video className="w-4 h-4" />;
-    }
   };
 
   if (loading) {
@@ -719,6 +773,12 @@ export default function CameraMonitor() {
 
   return (
     <div className="space-y-6">
+      {/* Violation Alert Banner */}
+      <ViolationAlertBanner 
+        violation={violationAlert} 
+        onClose={() => setViolationAlert(null)} 
+      />
+      
       {/* Stats Cards */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <div className="bg-white p-4 rounded-xl shadow-sm border">
@@ -794,350 +854,353 @@ export default function CameraMonitor() {
         </div>
       </div>
 
-      {/* Filter and View Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white p-4 rounded-xl shadow-sm border">
-        <div className="flex flex-wrap gap-2">
-          {["all", "parking", "traffic", "surveillance"].map((type) => (
-            <button
-              key={type}
-              onClick={() => setFilter(type)}
-              className={`px-4 py-2 rounded-lg text-sm font-medium transition ${
-                filter === type
-                  ? "bg-blue-600 text-white"
-                  : "bg-gray-100 text-gray-700 hover:bg-gray-200"
-              }`}
-            >
-              {type === "all" ? "All Cameras" : 
-               type === "parking" ? `🅿 Parking (${stats.parking})` :
-               type === "traffic" ? `🚦 Traffic (${stats.traffic})` :
-               `📹 Surveillance (${stats.surveillance})`}
-            </button>
-          ))}
+      {/* Tab Navigation */}
+      <div className="bg-white rounded-xl shadow-sm border overflow-hidden">
+        <div className="flex items-center justify-between p-4 border-b">
+          <div className="flex items-center gap-3">
+            <ParkingCircle className="w-6 h-6 text-purple-600" />
+            <div>
+              <h2 className="text-lg font-bold text-gray-800">Parking Area Live</h2>
+              <p className="text-xs text-gray-500">Showing {stats.parking} parking area{stats.parking !== 1 ? 's' : ''}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {/* WebSocket Connection Status */}
+            <span className={`text-sm flex items-center gap-1 px-2 py-1 rounded ${
+              wsConnected ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'
+            }`}>
+              {wsConnected ? (
+                <>
+                  <Wifi className="w-4 h-4" />
+                  Server Connected
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-4 h-4" />
+                  Server Offline
+                </>
+              )}
+            </span>
+            
+            <span className="text-sm text-gray-500 flex items-center gap-1">
+              <Cpu className="w-4 h-4 text-green-500" />
+              AI Detection
+            </span>
+            {activeTab === "cameras" && (
+              <button
+                onClick={() => setViewMode(viewMode === "grid" ? "list" : "grid")}
+                className="p-2 rounded-lg bg-gray-100 hover:bg-gray-200 transition"
+              >
+                <Maximize2 className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="text-sm text-gray-500 flex items-center gap-1">
-            <Cpu className="w-4 h-4 text-green-500" />
-            AI Detection Active
-          </span>
+        {/* Tabs */}
+        <div className="flex border-b bg-gray-50">
           <button
-            onClick={() => setViewMode(viewMode === "grid" ? "list" : "grid")}
-            className="p-2 rounded-lg bg-gray-100 hover:bg-gray-200 transition"
+            onClick={() => setActiveTab("cameras")}
+            className={`flex-1 px-6 py-3 font-medium transition flex items-center justify-center gap-2 ${
+              activeTab === "cameras"
+                ? "bg-white text-blue-600 border-b-2 border-blue-600"
+                : "text-gray-600 hover:text-gray-800"
+            }`}
           >
-            <Maximize2 className="w-4 h-4" />
+            <Video className="w-4 h-4" />
+            Parking Cameras
+            <span className="text-xs bg-red-500 text-white px-2 py-0.5 rounded-full animate-pulse">LIVE</span>
+          </button>
+          <button
+            onClick={() => setActiveTab("slots")}
+            className={`flex-1 px-6 py-3 font-medium transition flex items-center justify-center gap-2 ${
+              activeTab === "slots"
+                ? "bg-white text-blue-600 border-b-2 border-blue-600"
+                : "text-gray-600 hover:text-gray-800"
+            }`}
+          >
+            <ParkingCircle className="w-4 h-4" />
+            Camera Slots
           </button>
         </div>
       </div>
 
-      {/* Camera Grid */}
-      <div className={`grid gap-4 ${
-        viewMode === "grid" 
-          ? "grid-cols-1 md:grid-cols-2 lg:grid-cols-3" 
-          : "grid-cols-1"
-      }`}>
-        {filteredCameras.map((camera) => (
-          <div
-            key={camera.id}
-            className="bg-white rounded-xl shadow-sm border overflow-hidden hover:shadow-lg transition cursor-pointer group"
-            onClick={() => setSelectedCamera(camera)}
-          >
-            {/* Camera Feed */}
-            <div className={`relative ${viewMode === "grid" ? "h-52" : "h-72"} bg-gray-900`}>
-              {camera.status === "online" ? (
-                camera.type === "parking" ? (
-                  // Use Real-Time AI Feed for parking cameras
-                  camera.cameraConnected || camera.realTimeData ? (
-                    <RealTimeAIFeed 
-                      camera={camera} 
-                      realTimeData={camera.realTimeData}
-                      isLarge={viewMode === "list"} 
+      {/* Tab Content */}
+      {activeTab === "cameras" ? (
+        /* PARKING CAMERAS TAB - FULL Live Video Only */
+        <div>
+          <div className={`grid gap-4 ${
+            viewMode === "grid" 
+              ? "grid-cols-1 md:grid-cols-2 lg:grid-cols-3" 
+              : "grid-cols-1"
+          }`}>
+            {filteredCameras.map((camera) => (
+              <div
+                key={camera.id}
+                className="bg-white rounded-xl shadow-sm border overflow-hidden hover:shadow-lg transition cursor-pointer group"
+                onClick={() => setSelectedCamera(camera)}
+              >
+                {/* FULL Live Video Feed */}
+                <div className={`relative ${viewMode === "grid" ? "h-64" : "h-96"} bg-gray-900`}>
+                  {/* Priority: processedFrame > MJPEG stream > waiting */}
+                  {camera.realTimeData?.processedFrame ? (
+                    <img 
+                      src={camera.realTimeData.processedFrame}
+                      alt="Live AI Detection Feed"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : camera.cameraConnected ? (
+                    /* MJPEG Stream from Python Server */
+                    <img 
+                      src={`${CAMERA_SERVER_URL}/stream/${camera.id}`}
+                      alt="Live Camera Stream"
+                      className="w-full h-full object-cover"
+                      onError={(e) => {
+                        e.target.onerror = null;
+                        e.target.style.display = 'none';
+                      }}
                     />
                   ) : (
-                    <LiveCameraFeed 
-                      camera={camera} 
-                      parkingData={camera.parkingData}
-                      isLarge={viewMode === "list"} 
-                    />
-                  )
-                ) : (
-                  // Traffic/Surveillance simulated feed
-                  <div className="w-full h-full bg-gradient-to-br from-gray-800 to-gray-900 flex items-center justify-center">
-                    <div className="text-center">
-                      <Video className="w-12 h-12 text-gray-600 mx-auto mb-2" />
-                      <p className="text-gray-500 text-sm">{camera.name}</p>
-                      <p className="text-green-500 text-xs mt-1">● Live Stream</p>
+                    /* Waiting for Camera Connection - Show connect button */
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-gray-800 via-gray-900 to-black">
+                      <Video className="w-16 h-16 text-gray-600 mb-4 animate-pulse" />
+                      <p className="text-white text-lg font-medium mb-2">{camera.name || camera.address}</p>
+                      <p className="text-orange-400 text-sm animate-pulse mb-4">⏳ Waiting for camera...</p>
+                      
+                      {/* Connect Mobile Button */}
+                      <a 
+                        href={`${CAMERA_SERVER_URL}/camera/connect`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="px-4 py-2 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
+                          text-sm font-medium hover:from-blue-700 hover:to-purple-700 transition flex items-center gap-2"
+                      >
+                        <Smartphone className="w-4 h-4" />
+                        Connect Camera
+                      </a>
                     </div>
-                    {/* Live indicator */}
-                    <div className="absolute top-2 left-2 flex items-center gap-2">
-                      <div className="bg-red-500/90 px-2 py-1 rounded-md flex items-center gap-1">
-                        <div className="w-2 h-2 bg-white rounded-full animate-pulse" />
-                        <span className="text-xs text-white">LIVE</span>
-                      </div>
-                    </div>
-                    <div className="absolute bottom-2 right-2 bg-black/60 px-2 py-1 rounded-md">
-                      <span className="text-xs text-white font-mono">
-                        {new Date().toLocaleTimeString()}
-                      </span>
-                    </div>
-                  </div>
-                )
-              ) : (
-                <div className="w-full h-full flex items-center justify-center">
-                  <div className="text-center">
-                    <VideoOff className="w-12 h-12 text-red-400 mx-auto mb-2" />
-                    <p className="text-gray-400 text-sm">Camera Offline</p>
-                  </div>
-                </div>
-              )}
-
-              {/* Expand button */}
-              <button 
-                className="absolute top-2 right-2 p-2 bg-black/50 rounded-lg opacity-0 group-hover:opacity-100 transition z-10"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedCamera(camera);
-                }}
-              >
-                <Maximize2 className="w-4 h-4 text-white" />
-              </button>
-              
-              {/* Camera connection status for parking */}
-              {camera.type === "parking" && (
-                <div className={`absolute top-2 right-12 px-2 py-1 rounded-md text-xs font-medium
-                  ${camera.cameraConnected 
-                    ? 'bg-green-500 text-white' 
-                    : 'bg-orange-500 text-white'
-                  }`}>
-                  {camera.cameraConnected ? '📹 Camera Live' : '⏳ Waiting'}
-                </div>
-              )}
-            </div>
-
-            {/* Camera Info */}
-            <div className="p-4">
-              <div className="flex items-start justify-between mb-2">
-                <div>
-                  <h3 className="font-semibold text-gray-800">{camera.name || camera.address}</h3>
-                  {camera.location && (
-                    <p className="text-xs text-gray-500 flex items-center gap-1 mt-1">
-                      <MapPin className="w-3 h-3" />
-                      {camera.location.lat?.toFixed(4)}, {camera.location.lng?.toFixed(4)}
-                    </p>
                   )}
-                </div>
-                <div className={`px-2 py-1 rounded-full text-xs font-medium flex items-center gap-1
-                  ${camera.status === "online" ? "bg-green-100 text-green-700" : "bg-red-100 text-red-700"}`}>
-                  <div className={`w-2 h-2 rounded-full ${camera.status === "online" ? "bg-green-500" : "bg-red-500"}`} />
-                  {camera.status}
-                </div>
-              </div>
 
-              <div className="flex items-center justify-between mt-3">
-                <span className="flex items-center gap-2 text-sm text-gray-600 bg-gray-100 px-2 py-1 rounded">
-                  {getTypeIcon(camera.type)}
-                  {camera.type}
-                </span>
+                  {/* LIVE Badge */}
+                  {(camera.cameraConnected || camera.realTimeData?.processedFrame) && (
+                    <div className="absolute top-3 left-3 bg-red-600 px-3 py-1.5 rounded-lg flex items-center gap-2 animate-pulse shadow-lg">
+                      <div className="w-2.5 h-2.5 bg-white rounded-full" />
+                      <span className="text-sm text-white font-bold">LIVE</span>
+                    </div>
+                  )}
 
-                {camera.parkingEnabled && camera.parkingData && (
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-green-600">
-                      {camera.parkingData.available} free
-                    </span>
-                    <span className="text-gray-400">/</span>
-                    <span className="text-sm text-gray-500">
-                      {camera.parkingData.totalSlots}
-                    </span>
+                  {/* Detection Count */}
+                  {camera.realTimeData?.vehicleCount > 0 && (
+                    <div className="absolute top-3 right-14 bg-green-600 px-2 py-1 rounded-lg flex items-center gap-1 shadow-lg">
+                      <Car className="w-4 h-4 text-white" />
+                      <span className="text-sm text-white font-bold">{camera.realTimeData.vehicleCount}</span>
+                    </div>
+                  )}
+
+                  {/* Expand button */}
+                  <button 
+                    className="absolute top-3 right-3 p-2 bg-black/60 rounded-lg opacity-0 group-hover:opacity-100 transition z-10"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedCamera(camera);
+                    }}
+                  >
+                    <Maximize2 className="w-5 h-5 text-white" />
+                  </button>
+
+                  {/* Camera Name Overlay */}
+                  <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/80 to-transparent p-4">
+                    <h3 className="text-white font-semibold text-lg">{camera.name || camera.address}</h3>
+                    {camera.location && (
+                      <p className="text-gray-300 text-sm flex items-center gap-1">
+                        <MapPin className="w-3 h-3" />
+                        {camera.location.lat?.toFixed(4)}, {camera.location.lng?.toFixed(4)}
+                      </p>
+                    )}
                   </div>
-                )}
+                </div>
               </div>
-            </div>
+            ))}
           </div>
-        ))}
-      </div>
 
-      {/* Empty State */}
-      {filteredCameras.length === 0 && (
-        <div className="text-center py-12 bg-white rounded-xl border">
-          <Camera className="w-16 h-16 text-gray-300 mx-auto mb-4" />
-          <h3 className="text-lg font-medium text-gray-700">No cameras found</h3>
-          <p className="text-gray-500 mt-1">
-            {filter === "parking" 
-              ? "Add parking areas in the Parking section to see parking cameras"
-              : "No cameras match the current filter"}
-          </p>
+          {/* Empty State for Cameras Tab */}
+          {filteredCameras.length === 0 && (
+            <div className="text-center py-12 bg-white rounded-xl border">
+              <Video className="w-16 h-16 text-gray-300 mx-auto mb-4" />
+              <h3 className="text-lg font-medium text-gray-700">No parking cameras found</h3>
+              <p className="text-gray-500 mt-1">
+                Add parking areas in the Parking section to see live camera feeds
+              </p>
+            </div>
+          )}
+        </div>
+      ) : (
+        /* CAMERA SLOTS TAB - Previous Slot Grid with Canvas Drawing */
+        <div>
+          {/* Slots Grid */}
+          <div className="grid gap-4 grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
+            {filteredCameras.map((camera) => (
+              <div
+                key={camera.id}
+                className="bg-white rounded-xl shadow-sm border overflow-hidden hover:shadow-lg transition"
+              >
+                {/* Previous Slot Visualization with Canvas */}
+                <div className="relative h-64 bg-gray-900">
+                  <LiveCameraFeed 
+                    camera={camera} 
+                    parkingData={camera.parkingData}
+                    isLarge={false} 
+                  />
+                </div>
+
+                {/* Slot Info */}
+                <div className="p-4">
+                  <div className="flex items-start justify-between mb-2">
+                    <div>
+                      <h3 className="font-semibold text-gray-800">{camera.name || camera.address}</h3>
+                      {camera.location && (
+                        <p className="text-xs text-gray-500 flex items-center gap-1 mt-1">
+                          <MapPin className="w-3 h-3" />
+                          {camera.location.lat?.toFixed(4)}, {camera.location.lng?.toFixed(4)}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between mt-3">
+                    <span className="flex items-center gap-2 text-sm text-blue-600 bg-blue-50 px-2 py-1 rounded font-medium">
+                      <ParkingCircle className="w-4 h-4" />
+                      {camera.parkingData.totalSlots} Total Slots
+                    </span>
+
+                    <div className={`px-2 py-1 rounded-full text-xs font-bold ${
+                      (camera.parkingData.occupied / camera.parkingData.totalSlots) > 0.8 
+                        ? 'bg-red-100 text-red-600' 
+                        : (camera.parkingData.occupied / camera.parkingData.totalSlots) > 0.5
+                          ? 'bg-yellow-100 text-yellow-600'
+                          : 'bg-green-100 text-green-600'
+                    }`}>
+                      {Math.round((camera.parkingData.occupied / camera.parkingData.totalSlots) * 100)}% Full
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Empty State for Slots Tab */}
+          {filteredCameras.length === 0 && (
+            <div className="text-center py-12 bg-white rounded-xl border">
+              <ParkingCircle className="w-16 h-16 text-gray-300 mx-auto mb-4" />
+              <h3 className="text-lg font-medium text-gray-700">No parking slots found</h3>
+              <p className="text-gray-500 mt-1">
+                Add parking areas in the Parking section to see slot visualizations
+              </p>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Camera Detail Modal */}
+      {/* Camera Detail Modal - FULL SCREEN LIVE VIDEO ONLY */}
       {selectedCamera && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-2xl max-w-5xl w-full max-h-[90vh] overflow-auto">
-            <div className="p-6">
-              <div className="flex items-center justify-between mb-4">
-                <div>
-                  <h2 className="text-xl font-bold text-gray-800">{selectedCamera.name || selectedCamera.address}</h2>
-                  <p className="text-sm text-gray-500 flex items-center gap-1 mt-1">
-                    <MapPin className="w-4 h-4" />
-                    {selectedCamera.location?.lat?.toFixed(6)}, {selectedCamera.location?.lng?.toFixed(6)}
-                  </p>
-                </div>
-                <button
-                  onClick={() => setSelectedCamera(null)}
-                  className="p-2 hover:bg-gray-100 rounded-lg transition"
-                >
-                  <X className="w-6 h-6" />
-                </button>
-              </div>
+        <div className="fixed inset-0 bg-black flex items-center justify-center z-50">
+          {/* Close Button */}
+          <button
+            onClick={() => setSelectedCamera(null)}
+            className="absolute top-4 right-4 z-20 p-3 bg-black/60 hover:bg-black/80 rounded-full transition"
+          >
+            <X className="w-6 h-6 text-white" />
+          </button>
 
-              {/* Large Live Preview */}
-              <div className="relative h-[450px] bg-gray-900 rounded-xl overflow-hidden mb-4">
-                {selectedCamera.status === "online" ? (
-                  selectedCamera.type === "parking" ? (
-                    // Use Real-Time AI Feed for parking cameras in modal
-                    selectedCamera.cameraConnected || selectedCamera.realTimeData ? (
-                      <RealTimeAIFeed 
-                        camera={selectedCamera} 
-                        realTimeData={selectedCamera.realTimeData}
-                        isLarge={true} 
-                      />
-                    ) : (
-                      <LiveCameraFeed 
-                        camera={selectedCamera} 
-                        parkingData={selectedCamera.parkingData}
-                        isLarge={true} 
-                      />
-                    )
-                  ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-gray-800 to-gray-900 flex items-center justify-center">
-                      <div className="text-center">
-                        <Video className="w-20 h-20 text-gray-600 mx-auto mb-3" />
-                        <p className="text-gray-400 text-lg">{selectedCamera.name}</p>
-                        <p className="text-green-500 text-sm mt-2">● Live Stream Active</p>
-                        <p className="text-gray-500 text-xs mt-4">
-                          Connect real RTSP camera for live feed
-                        </p>
-                      </div>
-                      <div className="absolute top-4 left-4 flex items-center gap-2">
-                        <div className="bg-red-500/90 px-3 py-1.5 rounded-md flex items-center gap-2">
-                          <div className="w-2 h-2 bg-white rounded-full animate-pulse" />
-                          <span className="text-sm text-white font-medium">LIVE</span>
-                        </div>
-                        <div className="bg-green-500/90 px-3 py-1.5 rounded-md flex items-center gap-2">
-                          <Cpu className="w-4 h-4 text-white" />
-                          <span className="text-sm text-white">AI Active</span>
-                        </div>
-                      </div>
-                      <div className="absolute bottom-4 right-4 bg-black/60 px-3 py-1.5 rounded-md">
-                        <span className="text-sm text-white font-mono">
-                          {new Date().toLocaleTimeString()}
-                        </span>
-                      </div>
+          {/* Camera Name */}
+          <div className="absolute top-4 left-4 z-20 bg-black/60 backdrop-blur-sm px-4 py-2 rounded-lg">
+            <h2 className="text-white font-bold text-lg">{selectedCamera.name || selectedCamera.address}</h2>
+            {selectedCamera.location && (
+              <p className="text-gray-300 text-sm flex items-center gap-1">
+                <MapPin className="w-3 h-3" />
+                {selectedCamera.location.lat?.toFixed(4)}, {selectedCamera.location.lng?.toFixed(4)}
+              </p>
+            )}
+          </div>
+
+          {/* LIVE Badge */}
+          {(selectedCamera.cameraConnected || selectedCamera.realTimeData?.processedFrame) && (
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 bg-red-600 px-4 py-2 rounded-lg flex items-center gap-2 animate-pulse">
+              <div className="w-3 h-3 bg-white rounded-full" />
+              <span className="text-white font-bold">LIVE</span>
+            </div>
+          )}
+
+          {/* FULL SCREEN Live Video */}
+          <div className="w-full h-full">
+            {/* Priority: 1. WebSocket processed frame, 2. MJPEG stream, 3. Waiting */}
+            {selectedCamera.realTimeData?.processedFrame ? (
+              <img 
+                src={selectedCamera.realTimeData.processedFrame}
+                alt="Live AI Detection Feed"
+                className="w-full h-full object-contain"
+              />
+            ) : selectedCamera.cameraConnected ? (
+              <img 
+                src={`${CAMERA_SERVER_URL}/stream/${selectedCamera.id}`}
+                alt="Live Camera Stream"
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              /* Waiting for Camera Connection */
+              <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-gray-900 via-black to-gray-900">
+                <Video className="w-32 h-32 text-gray-600 mb-6 animate-pulse" />
+                <p className="text-white text-2xl font-medium mb-3">{selectedCamera.name || selectedCamera.address}</p>
+                <p className="text-orange-400 text-lg animate-pulse">⏳ Waiting for camera feed...</p>
+                <p className="text-gray-500 mt-4">Connect your mobile camera to start live streaming</p>
+                
+                {/* Connect Button */}
+                <a 
+                  href={`${CAMERA_SERVER_URL}/camera/connect`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-8 px-6 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
+                    text-lg font-medium hover:from-blue-700 hover:to-purple-700 transition flex items-center gap-3"
+                >
+                  <Smartphone className="w-6 h-6" />
+                  Connect Mobile Camera
+                </a>
+              </div>
+            )}
+          </div>
+
+          {/* Bottom Stats Bar */}
+          {(selectedCamera.cameraConnected || selectedCamera.realTimeData?.processedFrame) && (
+            <div className="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/90 to-transparent p-6">
+              <div className="flex items-center justify-center gap-8">
+                <div className="text-center">
+                  <p className="text-4xl font-bold text-green-400">{selectedCamera.realTimeData?.available || selectedCamera.parkingData?.available || 0}</p>
+                  <p className="text-gray-300">Available</p>
+                </div>
+                <div className="w-px h-12 bg-gray-600" />
+                <div className="text-center">
+                  <p className="text-4xl font-bold text-red-400">{selectedCamera.realTimeData?.occupied || selectedCamera.parkingData?.occupied || 0}</p>
+                  <p className="text-gray-300">Occupied</p>
+                </div>
+                <div className="w-px h-12 bg-gray-600" />
+                <div className="text-center">
+                  <p className="text-4xl font-bold text-blue-400">{selectedCamera.realTimeData?.totalSlots || selectedCamera.parkingData?.totalSlots || 0}</p>
+                  <p className="text-gray-300">Total</p>
+                </div>
+                {selectedCamera.realTimeData?.vehicleCount > 0 && (
+                  <>
+                    <div className="w-px h-12 bg-gray-600" />
+                    <div className="text-center">
+                      <p className="text-4xl font-bold text-purple-400">{selectedCamera.realTimeData.vehicleCount}</p>
+                      <p className="text-gray-300">Detected</p>
                     </div>
-                  )
-                ) : (
-                  <div className="absolute inset-0 flex items-center justify-center">
-                    <VideoOff className="w-20 h-20 text-red-400" />
-                  </div>
+                  </>
                 )}
               </div>
-
-              {/* Parking Details */}
-              {selectedCamera.parkingEnabled && selectedCamera.parkingData && (
-                <div className="bg-gradient-to-r from-purple-50 to-blue-50 rounded-xl p-5 mb-4 border border-purple-100">
-                  <h3 className="font-semibold mb-4 flex items-center gap-2 text-purple-800">
-                    <Cpu className="w-5 h-5" />
-                    AI Parking Detection - Live from Firebase
-                  </h3>
-                  <div className="grid grid-cols-4 gap-4">
-                    <div className="bg-white p-4 rounded-xl text-center shadow-sm">
-                      <p className="text-3xl font-bold text-blue-600">{selectedCamera.parkingData.totalSlots}</p>
-                      <p className="text-sm text-gray-500 mt-1">Total Slots</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-xl text-center shadow-sm">
-                      <p className="text-3xl font-bold text-red-600">{selectedCamera.parkingData.occupied}</p>
-                      <p className="text-sm text-gray-500 mt-1">Occupied</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-xl text-center shadow-sm">
-                      <p className="text-3xl font-bold text-green-600">{selectedCamera.parkingData.available}</p>
-                      <p className="text-sm text-gray-500 mt-1">Available</p>
-                    </div>
-                    <div className="bg-white p-4 rounded-xl text-center shadow-sm">
-                      <p className={`text-3xl font-bold ${
-                        (selectedCamera.parkingData.occupied / selectedCamera.parkingData.totalSlots) > 0.8 
-                          ? 'text-red-600' 
-                          : 'text-green-600'
-                      }`}>
-                        {Math.round((selectedCamera.parkingData.occupied / selectedCamera.parkingData.totalSlots) * 100)}%
-                      </p>
-                      <p className="text-sm text-gray-500 mt-1">Occupancy</p>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Real Camera Integration Info */}
-              <div className="bg-gradient-to-r from-blue-50 to-purple-50 rounded-xl p-4 mb-4 border border-blue-200">
-                <h3 className="font-semibold mb-2 flex items-center gap-2 text-blue-800">
-                  <Smartphone className="w-5 h-5" />
-                  📱 Connect Mobile Camera (Real-Time Detection)
-                </h3>
-                <p className="text-sm text-gray-600 mb-3">
-                  Use your phone camera for live parking detection. Opens camera streaming page.
-                </p>
-                <div className="flex gap-3">
-                  <a 
-                    href={`${CAMERA_SERVER_URL}/camera/connect`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex-1 px-4 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
-                      text-sm font-medium hover:from-blue-700 hover:to-purple-700 transition flex items-center justify-center gap-2"
-                  >
-                    <Smartphone className="w-5 h-5" />
-                    Open Mobile Camera
-                    <ExternalLink className="w-4 h-4" />
-                  </a>
-                  <a 
-                    href={`${CAMERA_SERVER_URL}/docs`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-4 py-3 bg-gray-200 text-gray-700 rounded-lg text-sm hover:bg-gray-300 transition flex items-center gap-2"
-                  >
-                    API Docs
-                    <ExternalLink className="w-4 h-4" />
-                  </a>
-                </div>
-                <div className="mt-3 p-3 bg-white rounded-lg border">
-                  <p className="text-xs text-gray-500 flex items-center gap-2">
-                    <Zap className="w-4 h-4 text-yellow-500" />
-                    <strong>How it works:</strong> Open the link on your phone → Select this parking → 
-                    Start camera → AI will detect vehicles and update slots in real-time!
-                  </p>
-                </div>
-                <p className="text-xs text-gray-400 mt-2">
-                  🔧 Python server must be running: <code className="bg-gray-100 px-1 rounded">cd python-server && python main.py</code>
-                </p>
-              </div>
-
-              {/* Actions */}
-              <div className="flex gap-3">
-                <button className="flex-1 py-3 bg-blue-600 text-white rounded-lg 
-                hover:bg-blue-700 transition flex items-center justify-center gap-2">
-                  <RefreshCw className="w-4 h-4" />
-                  Refresh Feed
-                </button>
-                <button className="flex-1 py-3 bg-purple-600 text-white rounded-lg 
-                hover:bg-purple-700 transition flex items-center justify-center gap-2">
-                  <Eye className="w-4 h-4" />
-                  View Analytics
-                </button>
-                <button className="flex-1 py-3 bg-gray-100 text-gray-700 rounded-lg 
-                hover:bg-gray-200 transition flex items-center justify-center gap-2">
-                  <Camera className="w-4 h-4" />
-                  Take Snapshot
-                </button>
-              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
     </div>
