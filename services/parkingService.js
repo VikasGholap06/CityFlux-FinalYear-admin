@@ -1,5 +1,5 @@
-import { ref, onValue } from "firebase/database";
-import { collection, addDoc, getDocs, doc, updateDoc, deleteDoc, GeoPoint, onSnapshot, serverTimestamp } from "firebase/firestore";
+import { ref, onValue, set } from "firebase/database";
+import { collection, addDoc, getDocs, doc, setDoc, updateDoc, deleteDoc, GeoPoint, onSnapshot, serverTimestamp } from "firebase/firestore";
 import { realtimeDb, db } from "./firebase";
 
 // Listen to real-time parking status
@@ -40,22 +40,36 @@ export function listenParkingAreas(callback) {
   });
 }
 
-// Add new parking area to Firestore
-// Matches existing structure + new fields: parkingType, vehicleTypes, ratePerHour, etc.
+// Add new parking area to Firestore and Realtime DB
 export async function addParkingArea(parkingData) {
   try {
     const parkingCollection = collection(db, "parking");
-    
-    // Create GeoPoint from latitude/longitude array - matching existing Firebase structure
+
+    // Find the next sequential number (demo_parking_01, demo_parking_02, ...)
+    const snapshot = await getDocs(parkingCollection);
+    let maxNum = 0;
+    snapshot.docs.forEach((d) => {
+      const match = d.id.match(/^demo_parking_(\d+)$/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (num > maxNum) maxNum = num;
+      }
+    });
+    const nextNum = String(maxNum + 1).padStart(2, "0");
+    const newId = `demo_parking_${nextNum}`;
+
+    // Create GeoPoint from latitude/longitude array
     const geoPoint = new GeoPoint(parkingData.location[0], parkingData.location[1]);
-    
-    const docRef = await addDoc(parkingCollection, {
+
+    // Save to Firestore with the sequential custom ID
+    const parkingDoc = doc(db, "parking", newId);
+    await setDoc(parkingDoc, {
       // Existing fields (required for Police/Citizen app compatibility)
       address: parkingData.address,
-      totalSlots: parkingData.totalSlots,
       availableSlots: parkingData.availableSlots,
       isLegal: parkingData.isLegal,
       location: geoPoint,
+      totalSlots: parkingData.totalSlots,
       
       // New fields (admin dashboard enhancements)
       parkingType: parkingData.parkingType || "free", // "free" or "paid"
@@ -68,12 +82,24 @@ export async function addParkingArea(parkingData) {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
     });
-    return docRef.id;
+
+    // Also write to Realtime DB under parking_live/<newId>
+    const realtimeRef = ref(realtimeDb, `parking_live/${newId}`);
+    await set(realtimeRef, {
+      address: parkingData.address,
+      availableSlots: parkingData.availableSlots,
+      isLegal: parkingData.isLegal,
+      location: parkingData.location, // Array format for realtime DB
+      totalSlots: parkingData.totalSlots
+    });
+
+    return newId;
   } catch (error) {
     console.error("Error adding parking area:", error);
     throw error;
   }
 }
+
 
 // Get all parking areas from Firestore
 export async function getAllParkingAreas() {

@@ -170,6 +170,7 @@ export default function AddParkingArea() {
       )}
 
       <form onSubmit={handleSubmit} className="space-y-5">
+
         {/* Address Input */}
         <div>
           <label className="block text-sm font-semibold text-gray-700 mb-2">
