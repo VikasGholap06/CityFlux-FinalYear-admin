@@ -26,31 +26,43 @@ export default function CamerasPage() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-100">
-        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+      <div className="flex items-center justify-center min-h-screen bg-[#f8fafc]">
+        <div className="text-center">
+          <div className="animate-spin rounded-full h-12 w-12 border-4 border-[#1e40af] border-t-transparent mx-auto"></div>
+          <p className="mt-4 text-[#1e40af] font-semibold">Loading Cameras...</p>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="flex min-h-screen bg-gray-100">
+    <div className="flex min-h-screen bg-[#f8fafc]">
       <Sidebar />
       
       <main className="flex-1 p-6">
         {/* Header */}
-        <div className="mb-6">
-          <h1 className="text-2xl font-bold text-gray-800">
-            🅿 Parking Area Live Cameras
-          </h1>
-          <p className="text-gray-500">
-            Live camera feeds from parking areas with AI-powered vehicle detection
-          </p>
+        <div className="mb-6 p-5 bg-white rounded-lg border border-[#e5e7eb]">
+          <div className="flex items-center gap-3">
+            <div className="w-1 h-10 bg-[#1e40af] rounded-full"></div>
+            <div>
+              <h1 className="text-xl font-bold text-[#1e40af] flex items-center gap-2">
+                थेट कॅमेरा • Live CCTV Cameras
+                <span className="px-2 py-0.5 bg-red-100 text-red-700 text-xs font-semibold rounded animate-pulse">
+                  LIVE
+                </span>
+              </h1>
+              <p className="text-sm text-gray-500">
+                Live camera feeds from parking areas with AI-powered vehicle detection
+              </p>
+            </div>
+          </div>
         </div>
 
-        {/* Camera Monitor Component */}
-        <CameraMonitor />
+        {/* Camera Monitor */}
+        <div className="bg-white rounded-lg border border-[#e5e7eb] p-5">
+          <CameraMonitor />
+        </div>
 
-        {/* AI Chat */}
         <AIChat />
       </main>
     </div>

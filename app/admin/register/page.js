@@ -27,11 +27,9 @@ export default function AdminRegister(){
 
       setLoading(true);
 
-      // 🔐 Create Firebase Auth user
       const cred = await createUserWithEmailAndPassword(auth,email,password);
       const uid = cred.user.uid;
 
-      // 🗂 Save in Firestore users collection
       await setDoc(doc(db,"users",uid),{
         uid: uid,
         name: name,
@@ -55,49 +53,64 @@ export default function AdminRegister(){
 
   return(
 
-    <div className="flex items-center justify-center min-h-screen bg-gradient-to-br from-blue-100 to-blue-200">
+    <div className="flex items-center justify-center min-h-screen bg-[#f8fafc]">
 
-      <div className="bg-white shadow-xl rounded-xl p-8 w-96">
+      {/* Tricolor bar */}
+      <div className="absolute top-0 left-0 right-0 h-1 flex">
+        <div className="flex-1 bg-[#FF9933]"></div>
+        <div className="flex-1 bg-white"></div>
+        <div className="flex-1 bg-[#138808]"></div>
+      </div>
 
-        <h2 className="text-2xl font-bold text-center mb-6">
+      <div className="bg-white rounded-lg p-8 w-96 border border-[#e5e7eb]">
+
+        <div className="w-16 h-16 bg-white rounded-full mx-auto mb-4 border-2 border-[#1e40af] overflow-hidden flex items-center justify-center">
+          <img src="/logo.jpeg" alt="Logo" className="w-[85%] h-[85%] object-contain" />
+        </div>
+
+        <h2 className="text-xl font-bold text-center mb-2 text-[#1e40af]">
           Create Admin Account
         </h2>
 
+        <p className="text-gray-500 text-sm mb-6 text-center">
+          Smart City Command Center
+        </p>
+
         <input
           placeholder="Full Name"
-          className="w-full border p-2 mb-3 rounded"
+          className="w-full border border-[#e5e7eb] p-3 mb-3 rounded-lg focus:border-[#1e40af] focus:ring-1 focus:ring-[#1e40af] outline-none transition text-gray-700 placeholder:text-gray-400"
           onChange={(e)=>setName(e.target.value)}
         />
 
         <input
           placeholder="Email"
-          className="w-full border p-2 mb-3 rounded"
+          className="w-full border border-[#e5e7eb] p-3 mb-3 rounded-lg focus:border-[#1e40af] focus:ring-1 focus:ring-[#1e40af] outline-none transition text-gray-700 placeholder:text-gray-400"
           onChange={(e)=>setEmail(e.target.value)}
         />
 
         <input
           placeholder="Phone"
-          className="w-full border p-2 mb-3 rounded"
+          className="w-full border border-[#e5e7eb] p-3 mb-3 rounded-lg focus:border-[#1e40af] focus:ring-1 focus:ring-[#1e40af] outline-none transition text-gray-700 placeholder:text-gray-400"
           onChange={(e)=>setPhone(e.target.value)}
         />
 
         <input
           type="password"
           placeholder="Password"
-          className="w-full border p-2 mb-4 rounded"
+          className="w-full border border-[#e5e7eb] p-3 mb-4 rounded-lg focus:border-[#1e40af] focus:ring-1 focus:ring-[#1e40af] outline-none transition text-gray-700 placeholder:text-gray-400"
           onChange={(e)=>setPassword(e.target.value)}
         />
 
         <button
           onClick={register}
-          className="w-full bg-green-600 text-white p-2 rounded-lg"
+          className="w-full bg-[#1e40af] text-white p-3 rounded-lg font-semibold hover:bg-[#1e3a8a] transition-all"
         >
           {loading ? "Creating..." : "Create Admin"}
         </button>
 
-        <p className="text-sm text-center mt-4">
+        <p className="text-sm text-center mt-5 text-gray-500">
           Already admin? 
-          <a href="/admin/login" className="text-blue-600 ml-1">
+          <a href="/admin/login" className="text-[#1e40af] font-semibold ml-1 hover:underline">
             Login
           </a>
         </p>

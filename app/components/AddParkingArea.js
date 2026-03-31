@@ -148,24 +148,24 @@ export default function AddParkingArea() {
   };
 
   return (
-    <div className="bg-white p-6 rounded-xl shadow-lg">
+    <div className="bg-white p-6 rounded-xl shadow-lg border border-gray-100">
       <div className="flex items-center gap-3 mb-6">
-        <PlusCircle className="w-6 h-6 text-blue-600" />
-        <h2 className="text-2xl font-bold text-gray-800">Add New Parking Area</h2>
+        <PlusCircle className="w-6 h-6 text-[#1e40af]" />
+        <h2 className="text-2xl font-extrabold text-[#1e40af]">Add New Parking Area</h2>
       </div>
 
       {message.text && (
-        <div className={`mb-4 p-4 rounded-lg flex items-center gap-2 ${
+        <div className={`mb-4 p-4 rounded-xl flex items-center gap-2 ${
           message.type === "success"
-            ? "bg-green-50 text-green-800 border border-green-200"
-            : "bg-red-50 text-red-800 border border-red-200"
+            ? "bg-green-50 text-green-800 border-2 border-green-200"
+            : "bg-red-50 text-red-800 border-2 border-red-200"
         }`}>
           {message.type === "success" ? (
             <CheckCircle2 className="w-5 h-5" />
           ) : (
             <XCircle className="w-5 h-5" />
           )}
-          <span className="font-medium">{message.text}</span>
+          <span className="font-bold">{message.text}</span>
         </div>
       )}
 
@@ -173,18 +173,18 @@ export default function AddParkingArea() {
 
         {/* Address Input */}
         <div>
-          <label className="block text-sm font-semibold text-gray-700 mb-2">
+          <label className="block text-sm font-bold text-[#1e40af] mb-2">
             Parking Address *
           </label>
           <div className="relative">
-            <MapPin className="absolute left-3 top-3 w-5 h-5 text-gray-400" />
+            <MapPin className="absolute left-3 top-3 w-5 h-5 text-blue-500" />
             <input
               type="text"
               name="address"
               value={formData.address}
               onChange={handleChange}
               placeholder="e.g., Bus Stand Parking Zone"
-              className="w-full pl-10 pr-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition"
+              className="w-full pl-10 pr-4 py-3 border-2 border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition font-medium text-gray-800"
               required
             />
           </div>
@@ -193,7 +193,7 @@ export default function AddParkingArea() {
         {/* Slots Section */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-2">
+            <label className="block text-sm font-bold text-[#1e40af] mb-2">
               Total Slots *
             </label>
             <input
@@ -203,13 +203,13 @@ export default function AddParkingArea() {
               onChange={handleChange}
               placeholder="e.g., 25"
               min="0"
-              className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition"
+              className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition font-medium text-gray-800"
               required
             />
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-gray-700 mb-2">
+            <label className="block text-sm font-bold text-[#1e40af] mb-2">
               Available Slots *
             </label>
             <input

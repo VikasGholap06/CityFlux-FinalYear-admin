@@ -70,16 +70,16 @@ export default function ParkingAreasList() {
   const paidCount = parkingAreas.filter(a => a.parkingType === "paid").length;
 
   return (
-    <div className="bg-white p-6 rounded-xl shadow-lg">
+    <div className="bg-white p-6 rounded-xl shadow-lg border border-gray-100">
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
-          <MapPin className="w-6 h-6 text-blue-600" />
-          <h2 className="text-2xl font-bold text-gray-800">All Parking Areas</h2>
-          <span className="px-2 py-1 bg-blue-100 text-blue-700 text-sm font-medium rounded-full">
+          <MapPin className="w-6 h-6 text-[#1e40af]" />
+          <h2 className="text-2xl font-extrabold text-[#1e40af]">All Parking Areas</h2>
+          <span className="px-3 py-1 bg-blue-100 text-[#1e40af] text-sm font-bold rounded-full">
             {parkingAreas.length}
           </span>
         </div>
-        <div className="flex items-center gap-2 text-xs text-gray-500">
+        <div className="flex items-center gap-2 text-xs text-gray-600 font-semibold">
           <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
           Live Updates
         </div>
@@ -89,20 +89,20 @@ export default function ParkingAreasList() {
       <div className="flex gap-2 mb-4">
         <button
           onClick={() => setFilter("all")}
-          className={`px-4 py-2 rounded-lg font-medium text-sm transition ${
+          className={`px-4 py-2 rounded-xl font-bold text-sm transition ${
             filter === "all"
-              ? "bg-blue-600 text-white"
-              : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              ? "bg-[#1e40af] text-white shadow-lg shadow-blue-500/30"
+              : "bg-gray-100 text-gray-700 hover:bg-gray-200"
           }`}
         >
           All ({parkingAreas.length})
         </button>
         <button
           onClick={() => setFilter("free")}
-          className={`px-4 py-2 rounded-lg font-medium text-sm transition flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-xl font-bold text-sm transition flex items-center gap-2 ${
             filter === "free"
-              ? "bg-green-600 text-white"
-              : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              ? "bg-green-600 text-white shadow-lg shadow-green-500/30"
+              : "bg-gray-100 text-gray-700 hover:bg-gray-200"
           }`}
         >
           <Zap className="w-4 h-4" />
@@ -110,10 +110,10 @@ export default function ParkingAreasList() {
         </button>
         <button
           onClick={() => setFilter("paid")}
-          className={`px-4 py-2 rounded-lg font-medium text-sm transition flex items-center gap-2 ${
+          className={`px-4 py-2 rounded-xl font-bold text-sm transition flex items-center gap-2 ${
             filter === "paid"
-              ? "bg-purple-600 text-white"
-              : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              ? "bg-purple-600 text-white shadow-lg shadow-purple-500/30"
+              : "bg-gray-100 text-gray-700 hover:bg-gray-200"
           }`}
         >
           <IndianRupee className="w-4 h-4" />
@@ -122,7 +122,7 @@ export default function ParkingAreasList() {
       </div>
 
       {error && (
-        <div className="mb-4 p-4 bg-red-50 text-red-800 rounded-lg border border-red-200 flex items-center gap-2">
+        <div className="mb-4 p-4 bg-red-50 text-red-800 rounded-xl border-2 border-red-200 flex items-center gap-2 font-semibold">
           <XCircle className="w-5 h-5" />
           <span>{error}</span>
         </div>

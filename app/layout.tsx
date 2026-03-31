@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Chh. Sambhaji Nagar Municipal Corporation - Smart City Dashboard",
-  description: "Intelligent Urban Management System for Chh. Sambhaji Nagar (Aurangabad) Municipal Corporation",
+  title: "छत्रपती संभाजीनगर महानगरपालिका | Smart City Dashboard",
+  description: "Chhatrapati Sambhajinagar Municipal Corporation - Intelligent Urban Management System for Smart City Command Center",
 };
 
 export default function RootLayout({

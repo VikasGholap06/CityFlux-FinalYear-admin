@@ -96,21 +96,21 @@ export default function AlertBroadcaster() {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       {/* Alert Form */}
-      <div className="bg-white rounded-xl shadow-sm border p-6">
+      <div className="bg-white rounded-xl shadow-lg border border-gray-100 p-6">
         <div className="flex items-center gap-3 mb-6">
-          <div className="w-12 h-12 bg-red-100 rounded-xl flex items-center justify-center">
-            <AlertTriangle className="w-6 h-6 text-red-600" />
+          <div className="w-14 h-14 bg-red-100 rounded-xl flex items-center justify-center">
+            <AlertTriangle className="w-7 h-7 text-red-600" />
           </div>
           <div>
-            <h2 className="text-xl font-bold text-gray-800">Broadcast Alert</h2>
-            <p className="text-sm text-gray-500">Send emergency notifications</p>
+            <h2 className="text-xl font-extrabold text-[#1e40af]">Broadcast Alert</h2>
+            <p className="text-sm text-gray-600 font-semibold">Send emergency notifications</p>
           </div>
         </div>
 
         {/* Success Message */}
         {success && (
-          <div className="mb-4 p-4 bg-green-50 border border-green-200 rounded-xl 
-          flex items-center gap-3 text-green-700">
+          <div className="mb-4 p-4 bg-green-50 border-2 border-green-200 rounded-xl 
+          flex items-center gap-3 text-green-700 font-bold">
             <CheckCircle className="w-5 h-5" />
             Alert broadcasted successfully!
           </div>
@@ -118,7 +118,7 @@ export default function AlertBroadcaster() {
 
         {/* Title */}
         <div className="mb-4">
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+          <label className="block text-sm font-bold text-[#1e40af] mb-2">
             Alert Title *
           </label>
           <input
@@ -126,14 +126,14 @@ export default function AlertBroadcaster() {
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="e.g., Road Closure - Station Road"
-            className="w-full px-4 py-3 border rounded-xl focus:ring-2 focus:ring-blue-500 
-            focus:border-blue-500 outline-none"
+            className="w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 
+            focus:border-blue-500 outline-none font-medium text-gray-800"
           />
         </div>
 
         {/* Message */}
         <div className="mb-4">
-          <label className="block text-sm font-medium text-gray-700 mb-2">
+          <label className="block text-sm font-bold text-[#1e40af] mb-2">
             Message *
           </label>
           <textarea
@@ -233,14 +233,14 @@ export default function AlertBroadcaster() {
       </div>
 
       {/* Alert History */}
-      <div className="bg-white rounded-xl shadow-sm border p-6">
+      <div className="bg-white rounded-xl shadow-lg border border-gray-100 p-6">
         <div className="flex items-center gap-3 mb-6">
-          <div className="w-12 h-12 bg-blue-100 rounded-xl flex items-center justify-center">
-            <History className="w-6 h-6 text-blue-600" />
+          <div className="w-14 h-14 bg-blue-100 rounded-xl flex items-center justify-center">
+            <History className="w-7 h-7 text-[#1e40af]" />
           </div>
           <div>
-            <h2 className="text-xl font-bold text-gray-800">Recent Alerts</h2>
-            <p className="text-sm text-gray-500">Last 50 broadcasts</p>
+            <h2 className="text-xl font-extrabold text-[#1e40af]">Recent Alerts</h2>
+            <p className="text-sm text-gray-600 font-semibold">Last 50 broadcasts</p>
           </div>
         </div>
 
