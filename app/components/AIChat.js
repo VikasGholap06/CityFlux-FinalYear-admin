@@ -24,7 +24,7 @@ export default function AIChat() {
       setMessages([
         {
           role: "assistant",
-          content: "🙏 नमस्कार! मैं Chh. Sambhaji Nagar Municipal Corporation का AI Assistant हूं। \n\nI can help you with:\n• 📊 Check reports & traffic status\n• 🚨 Send emergency alerts\n• 🅿️ Monitor parking availability\n• 📹 Check camera status\n\nHow can I assist you today?",
+          content: "🙏 नमस्कार! मैं Solapur Municipal Corporation का AI Assistant हूं। \n\nI can help you with:\n• 📊 Check reports & traffic status\n• 🚨 Send emergency alerts\n• 🅿️ Monitor parking availability\n• 📹 Check camera status\n\nHow can I assist you today?",
           timestamp: new Date(),
         },
       ]);

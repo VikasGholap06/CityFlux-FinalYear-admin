@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "छत्रपती संभाजीनगर महानगरपालिका | Smart City Dashboard",
-  description: "Chhatrapati Sambhajinagar Municipal Corporation - Intelligent Urban Management System for Smart City Command Center",
+  title: "सोलापूर महानगरपालिका | Smart City Dashboard",
+  description: "Solapur Municipal Corporation - Intelligent Urban Management System for Smart City Command Center",
 };
 
 export default function RootLayout({

@@ -46,6 +46,71 @@ FIREBASE_CONFIG = {
 
 FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_CONFIG['projectId']}/databases/(default)/documents"
 
+async def fetch_traffic_cameras_from_firebase():
+    """Fetch traffic cameras from Firebase using REST API"""
+    try:
+        # Add API key to request
+        url = f"{FIRESTORE_URL}/traffic-cameras?key={FIREBASE_CONFIG['apiKey']}"
+        
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(url)
+            
+            print(f"🔍 Firebase traffic cameras response status: {response.status_code}")
+            
+            if response.status_code == 200:
+                data = response.json()
+                cameras = []
+                
+                print(f"📦 Raw Firebase traffic camera data: {data}")
+                
+                for doc in data.get("documents", []):
+                    try:
+                        doc_id = doc["name"].split("/")[-1]
+                        fields = doc.get("fields", {})
+                        
+                        # Helper function to extract Firestore values
+                        def get_value(field_data):
+                            if not field_data:
+                                return None
+                            if "stringValue" in field_data:
+                                return field_data["stringValue"]
+                            if "integerValue" in field_data:
+                                return int(field_data["integerValue"])
+                            if "booleanValue" in field_data:
+                                return field_data["booleanValue"]
+                            if "geoPointValue" in field_data:
+                                geo_point = field_data["geoPointValue"]
+                                return {
+                                    "lat": float(geo_point.get("latitude", 0)),
+                                    "lng": float(geo_point.get("longitude", 0)),
+                                }
+                            return None
+                        
+                        name = get_value(fields.get("name")) or "Unnamed Camera"
+                        location = get_value(fields.get("location")) or ""
+                        coordinates = get_value(fields.get("coordinates"))
+                        
+                        camera = {
+                            "id": doc_id,
+                            "name": name,
+                            "location": location,
+                            "description": get_value(fields.get("description")) or "",
+                            "coordinates": coordinates
+                        }
+                        cameras.append(camera)
+                        print(f"✅ Parsed traffic camera: {name} at {location}")
+                    except Exception as e:
+                        print(f"⚠️ Error parsing traffic camera doc: {e}")
+                        continue
+                
+                return cameras
+            else:
+                print(f"❌ Firebase returned status {response.status_code}")
+                return []
+    except Exception as e:
+        print(f"❌ Firebase traffic camera fetch error: {e}")
+        return []
+
 async def fetch_parking_from_firebase():
     """Fetch parking areas from Firebase using REST API"""
     try:
@@ -356,7 +421,7 @@ class ParkingAI:
                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         
         # Location
-        cv2.putText(overlay, "📍 Chh. Sambhaji Nagar", (20, 58), 
+        cv2.putText(overlay, "📍 Solapur", (20, 58), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         
         # ==================== STATS PANEL (Right Side) ====================
@@ -461,7 +526,7 @@ class ParkingAI:
         overlay[h-40:h] = cv2.addWeighted(overlay[h-40:h], 0.3, bottom_bar, 0.7, 0)
         
         # Bottom info
-        cv2.putText(overlay, "🏛️ Chh. Sambhaji Nagar Municipal Corporation", (15, h - 15), 
+        cv2.putText(overlay, "🏛️ Solapur Municipal Corporation", (15, h - 15), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         cv2.putText(overlay, "CityFlux AI v3.0", (w - 130, h - 15), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
@@ -494,6 +559,11 @@ connected_cameras: Dict[str, WebSocket] = {}
 latest_frames: Dict[str, bytes] = {}
 parking_data: Dict[str, dict] = {}
 
+# Traffic camera state
+connected_traffic_cameras: Dict[str, WebSocket] = {}
+latest_traffic_frames: Dict[str, bytes] = {}
+connected_traffic_dashboards: Set[WebSocket] = set()
+
 # Violation Detector
 from parking_ai import ViolationDetector, upload_violation_to_firebase
 violation_detector = ViolationDetector()
@@ -509,6 +579,497 @@ DEFAULT_PARKING = {
 
 
 # ==================== MOBILE CAMERA PAGE ====================
+
+MOBILE_TRAFFIC_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>🚦 Traffic Camera</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+            min-height: 100vh;
+            color: white;
+            overflow-x: hidden;
+        }
+        
+        .header {
+            background: rgba(0,0,0,0.5);
+            padding: 15px;
+            text-align: center;
+            border-bottom: 2px solid #ff6b00;
+        }
+        
+        .header h1 {
+            font-size: 1.3em;
+            background: linear-gradient(90deg, #ff6b00, #ff0000);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        
+        .container {
+            padding: 15px;
+            max-width: 600px;
+            margin: 0 auto;
+        }
+        
+        .status-card {
+            background: rgba(255,255,255,0.1);
+            border-radius: 15px;
+            padding: 15px;
+            margin-bottom: 15px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        
+        .camera-select {
+            width: 100%;
+            padding: 15px;
+            border-radius: 10px;
+            border: 2px solid #ff6b00;
+            background: rgba(0,0,0,0.5);
+            color: white;
+            font-size: 1em;
+            margin-bottom: 10px;
+            cursor: pointer;
+        }
+        
+        .camera-select option {
+            background: #1a1a2e;
+            color: white;
+            padding: 10px;
+        }
+        
+        .camera-info {
+            display: flex;
+            justify-content: space-between;
+            padding: 10px;
+            background: rgba(255,107,0,0.1);
+            border-radius: 8px;
+            font-size: 0.9em;
+        }
+        
+        .status-indicator {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-top: 10px;
+        }
+        
+        .status-dot {
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            animation: pulse 1.5s infinite;
+        }
+        
+        .status-dot.connecting { background: #ffd700; }
+        .status-dot.connected { background: #ff6b00; }
+        .status-dot.streaming { background: #ff6b00; box-shadow: 0 0 20px #ff6b00; }
+        .status-dot.error { background: #ff4444; }
+        
+        @keyframes pulse {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.7; transform: scale(1.1); }
+        }
+        
+        .video-container {
+            position: relative;
+            width: 100%;
+            aspect-ratio: 4/3;
+            background: #000;
+            border-radius: 15px;
+            overflow: hidden;
+            margin-bottom: 15px;
+            border: 2px solid #333;
+        }
+        
+        #videoPreview {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        
+        .video-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            padding: 10px;
+            background: linear-gradient(180deg, rgba(0,0,0,0.7) 0%, transparent 100%);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .live-badge {
+            background: #ff0000;
+            padding: 4px 10px;
+            border-radius: 4px;
+            font-size: 0.7em;
+            font-weight: bold;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            animation: pulse 1s infinite;
+        }
+        
+        .live-badge::before {
+            content: '';
+            width: 8px;
+            height: 8px;
+            background: white;
+            border-radius: 50%;
+        }
+        
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+        
+        .stat-box {
+            background: rgba(0,0,0,0.3);
+            padding: 15px 10px;
+            border-radius: 10px;
+            text-align: center;
+        }
+        
+        .stat-value {
+            font-size: 1.8em;
+            font-weight: bold;
+            margin-bottom: 5px;
+            color: #ff6b00;
+        }
+        
+        .stat-label {
+            font-size: 0.7em;
+            color: #888;
+            text-transform: uppercase;
+        }
+        
+        .btn {
+            width: 100%;
+            padding: 18px;
+            border: none;
+            border-radius: 12px;
+            font-size: 1.1em;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.3s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+        }
+        
+        .btn-start {
+            background: linear-gradient(135deg, #ff6b00 0%, #ff0000 100%);
+            color: white;
+        }
+        
+        .btn-stop {
+            background: linear-gradient(135deg, #ff4444 0%, #ff6b6b 100%);
+            color: white;
+        }
+        
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        
+        .fps-counter {
+            position: fixed;
+            bottom: 10px;
+            right: 10px;
+            background: rgba(0,0,0,0.7);
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-size: 0.7em;
+            color: #ff6b00;
+        }
+        
+        .loading {
+            text-align: center;
+            padding: 20px;
+            color: #888;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>🚦 CityFlux Traffic Camera</h1>
+    </div>
+    
+    <div class="container">
+        <!-- Traffic Camera Selection -->
+        <div class="status-card">
+            <label style="color: #ff6b00; font-weight: bold; margin-bottom: 10px; display: block;">
+                📍 Select Traffic Camera:
+            </label>
+            <select class="camera-select" id="cameraSelect" onchange="onCameraChange()">
+                <option value="">-- Loading Traffic Cameras --</option>
+            </select>
+            <div class="camera-info" id="cameraInfo" style="display: none;">
+                <span>🚦 <span id="cameraName">-</span></span>
+                <span><span id="cameraLocation">-</span></span>
+            </div>
+            <div class="status-indicator">
+                <div class="status-dot" id="statusDot"></div>
+                <span id="statusText">Select a camera to start</span>
+            </div>
+        </div>
+        
+        <div class="video-container">
+            <video id="videoPreview" autoplay playsinline muted></video>
+            <div class="video-overlay" id="videoOverlay" style="display: none;">
+                <div class="live-badge">LIVE</div>
+                <span id="aiStatus">🎥 Streaming</span>
+            </div>
+        </div>
+        
+        <div class="stats-grid">
+            <div class="stat-box">
+                <div class="stat-value" id="framesSent">0</div>
+                <div class="stat-label">Frames Sent</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-value" id="duration">0s</div>
+                <div class="stat-label">Duration</div>
+            </div>
+        </div>
+        
+        <button class="btn btn-start" id="startBtn" onclick="startCamera()" disabled>
+            📹 Select Camera First
+        </button>
+        
+        <button class="btn btn-stop" id="stopBtn" onclick="stopCamera()" style="display: none;">
+            ⏹️ Stop Camera
+        </button>
+    </div>
+    
+    <div class="fps-counter" id="fpsCounter">FPS: --</div>
+
+    <script>
+        let ws = null;
+        let stream = null;
+        let isStreaming = false;
+        let frameCount = 0;
+        let lastFpsTime = Date.now();
+        let selectedCamera = null;
+        let trafficCameras = [];
+        let startTime = null;
+        let durationInterval = null;
+        
+        const video = document.getElementById('videoPreview');
+        const statusDot = document.getElementById('statusDot');
+        const statusText = document.getElementById('statusText');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const videoOverlay = document.getElementById('videoOverlay');
+        const cameraSelect = document.getElementById('cameraSelect');
+        
+        // Load traffic cameras on page load
+        async function loadTrafficCameras() {
+            try {
+                const response = await fetch('/api/traffic-cameras');
+                const data = await response.json();
+                trafficCameras = data.cameras || [];
+                
+                cameraSelect.innerHTML = '<option value="">-- Select Traffic Camera --</option>';
+                
+                if (trafficCameras.length === 0) {
+                    cameraSelect.innerHTML += '<option value="" disabled>No traffic cameras found</option>';
+                } else {
+                    trafficCameras.forEach(c => {
+                        const option = document.createElement('option');
+                        option.value = c.id;
+                        option.textContent = `${c.name} - ${c.location || 'Unknown location'}`;
+                        cameraSelect.appendChild(option);
+                    });
+                }
+            } catch (e) {
+                console.error('Failed to load traffic cameras:', e);
+                cameraSelect.innerHTML = '<option value="">Failed to load - Refresh page</option>';
+            }
+        }
+        
+        function onCameraChange() {
+            const cameraId = cameraSelect.value;
+            selectedCamera = trafficCameras.find(c => c.id === cameraId);
+            
+            if (selectedCamera) {
+                document.getElementById('cameraInfo').style.display = 'flex';
+                document.getElementById('cameraName').textContent = selectedCamera.name || 'Unknown';
+                document.getElementById('cameraLocation').textContent = selectedCamera.location || 'Unknown location';
+                
+                startBtn.disabled = false;
+                startBtn.textContent = '📹 Start Camera';
+                updateStatus('', 'Ready - Tap Start Camera');
+            } else {
+                document.getElementById('cameraInfo').style.display = 'none';
+                startBtn.disabled = true;
+                startBtn.textContent = '📹 Select Camera First';
+            }
+        }
+        
+        function updateStatus(status, text) {
+            statusDot.className = 'status-dot ' + status;
+            statusText.textContent = text;
+        }
+        
+        async function startCamera() {
+            if (!selectedCamera) {
+                alert('Please select a traffic camera first!');
+                return;
+            }
+            
+            try {
+                updateStatus('connecting', 'Accessing camera...');
+                startBtn.disabled = true;
+                
+                const constraints = {
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    }
+                };
+                
+                stream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = stream;
+                
+                updateStatus('connecting', 'Connecting to server...');
+                
+                // Connect WebSocket with camera_id
+                const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const wsUrl = `${protocol}//${location.host}/ws/traffic/${selectedCamera.id}`;
+                
+                ws = new WebSocket(wsUrl);
+                
+                ws.onopen = () => {
+                    updateStatus('streaming', '🔴 LIVE - ' + (selectedCamera.name || 'Traffic Camera'));
+                    startBtn.style.display = 'none';
+                    stopBtn.style.display = 'flex';
+                    videoOverlay.style.display = 'flex';
+                    cameraSelect.disabled = true;
+                    isStreaming = true;
+                    startTime = Date.now();
+                    startDurationCounter();
+                    sendFrames();
+                };
+                
+                ws.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    console.log('Server response:', data);
+                };
+                
+                ws.onerror = (e) => {
+                    console.error('WebSocket error:', e);
+                    updateStatus('error', 'Connection error');
+                };
+                
+                ws.onclose = () => {
+                    if (isStreaming) {
+                        updateStatus('error', 'Connection lost');
+                        stopCamera();
+                    }
+                };
+                
+            } catch (error) {
+                console.error('Camera error:', error);
+                updateStatus('error', 'Camera access denied');
+                startBtn.disabled = false;
+            }
+        }
+        
+        function stopCamera() {
+            isStreaming = false;
+            
+            if (durationInterval) {
+                clearInterval(durationInterval);
+                durationInterval = null;
+            }
+            
+            if (ws) {
+                ws.close();
+                ws = null;
+            }
+            
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                stream = null;
+            }
+            
+            video.srcObject = null;
+            startBtn.style.display = 'flex';
+            startBtn.disabled = false;
+            stopBtn.style.display = 'none';
+            videoOverlay.style.display = 'none';
+            cameraSelect.disabled = false;
+            updateStatus('', 'Camera stopped');
+            document.getElementById('framesSent').textContent = '0';
+            document.getElementById('duration').textContent = '0s';
+        }
+        
+        function startDurationCounter() {
+            durationInterval = setInterval(() => {
+                if (startTime) {
+                    const elapsed = Math.floor((Date.now() - startTime) / 1000);
+                    document.getElementById('duration').textContent = `${elapsed}s`;
+                }
+            }, 1000);
+        }
+        
+        function sendFrames() {
+            if (!isStreaming || !ws || ws.readyState !== WebSocket.OPEN) return;
+            
+            const canvas = document.createElement('canvas');
+            canvas.width = 640;
+            canvas.height = 480;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(video, 0, 0, 640, 480);
+            
+            const frame = canvas.toDataURL('image/jpeg', 0.7);
+            
+            try {
+                ws.send(JSON.stringify({
+                    type: 'frame',
+                    data: frame,
+                    camera_id: selectedCamera.id,
+                    camera_name: selectedCamera.name,
+                    timestamp: Date.now()
+                }));
+                
+                frameCount++;
+                document.getElementById('framesSent').textContent = frameCount;
+                
+                const now = Date.now();
+                if (now - lastFpsTime >= 1000) {
+                    document.getElementById('fpsCounter').textContent = `FPS: ${frameCount}`;
+                    frameCount = 0;
+                    lastFpsTime = now;
+                }
+            } catch (e) {
+                console.error('Send error:', e);
+            }
+            
+            setTimeout(sendFrames, 100);
+        }
+        
+        // Initialize
+        updateStatus('', 'Loading traffic cameras...');
+        loadTrafficCameras();
+    </script>
+</body>
+</html>
+"""
 
 MOBILE_CAMERA_HTML = """
 <!DOCTYPE html>
@@ -1048,23 +1609,37 @@ async def home():
         <title>CityFlux AI Server</title>
         <style>
             body {{ font-family: Arial; background: #1a1a2e; color: white; padding: 40px; text-align: center; }}
-            .card {{ background: rgba(255,255,255,0.1); padding: 30px; border-radius: 15px; max-width: 500px; margin: 0 auto; }}
+            .card {{ background: rgba(255,255,255,0.1); padding: 30px; border-radius: 15px; max-width: 600px; margin: 0 auto; }}
             h1 {{ color: #00ff88; }}
+            .subtitle {{ color: #00d4ff; margin-top: -10px; }}
             a {{ color: #00d4ff; text-decoration: none; }}
             .url {{ background: #000; padding: 15px; border-radius: 8px; margin: 15px 0; font-family: monospace; }}
-            .btn {{ display: inline-block; background: linear-gradient(135deg, #00ff88, #00d4ff); color: #000; padding: 15px 30px; border-radius: 8px; font-weight: bold; margin: 10px; }}
+            .btn {{ display: inline-block; background: linear-gradient(135deg, #00ff88, #00d4ff); color: #000; padding: 15px 30px; border-radius: 8px; font-weight: bold; margin: 10px; text-decoration: none; }}
+            .btn-traffic {{ background: linear-gradient(135deg, #ff6b00, #ff0000); color: white; }}
+            .section {{ margin: 30px 0; padding: 20px; background: rgba(0,0,0,0.3); border-radius: 10px; }}
         </style>
     </head>
     <body>
         <div class="card">
             <h1>🚀 CityFlux AI Server v3.0</h1>
-            <p>Real-Time Parking Surveillance with YOLOv8</p>
+            <p class="subtitle">Real-Time Surveillance System with YOLOv8</p>
             <hr style="border-color: #333; margin: 20px 0;">
             
-            <h3>📱 Mobile Camera URL:</h3>
-            <div class="url">https://{ip}:8000/camera</div>
+            <div class="section">
+                <h3>🅿️ Parking Camera</h3>
+                <p style="font-size: 0.9em; color: #888;">AI-Powered Parking Slot Detection</p>
+                <div class="url">https://{ip}:8000/camera</div>
+                <a href="/camera" class="btn">📹 Open Parking Camera</a>
+            </div>
+
+            <div class="section">
+                <h3>🚦 Traffic Camera</h3>
+                <p style="font-size: 0.9em; color: #888;">Live Traffic Monitoring & Broadcasting</p>
+                <div class="url">https://{ip}:8000/traffic</div>
+                <a href="/traffic" class="btn btn-traffic">📹 Open Traffic Camera</a>
+            </div>
             
-            <a href="/camera" class="btn">📹 Open Camera Page</a>
+            <hr style="border-color: #333; margin: 20px 0;">
             <a href="/docs" class="btn">📚 API Docs</a>
             
             <p style="color: #666; margin-top: 20px; font-size: 0.8em;">
@@ -1109,6 +1684,28 @@ async def get_parking_areas():
         print("⚠️ Using demo parking areas (Firebase fetch failed)")
     
     return {"parking_areas": areas, "count": len(areas)}
+
+
+@app.get("/api/traffic-cameras")
+async def get_traffic_cameras():
+    """Fetch all traffic cameras from Firebase REST API"""
+    cameras = await fetch_traffic_cameras_from_firebase()
+    
+    # If no cameras from Firebase, use demo data
+    if not cameras:
+        cameras = [
+            {"id": "demo_traffic_1", "name": "Main Intersection", "location": "Downtown", "description": "Main traffic intersection camera"},
+            {"id": "demo_traffic_2", "name": "Highway Exit", "location": "North Exit", "description": "Highway exit monitoring"},
+        ]
+        print("⚠️ Using demo traffic cameras (Firebase fetch failed)")
+    
+    return {"cameras": cameras, "count": len(cameras)}
+
+
+@app.get("/traffic", response_class=HTMLResponse)
+async def traffic_camera_page():
+    """Mobile traffic camera page"""
+    return HTMLResponse(content=MOBILE_TRAFFIC_HTML)
 
 
 # ==================== WEBSOCKET HANDLERS ====================
@@ -1457,6 +2054,107 @@ async def broadcast_to_dashboards(camera_id: str, data: dict):
         connected_dashboards.discard(d)
 
 
+# ==================== TRAFFIC CAMERA WEBSOCKET ====================
+
+@app.websocket("/ws/traffic/{camera_id}")
+async def traffic_camera_websocket(websocket: WebSocket, camera_id: str):
+    """Handle mobile traffic camera connection"""
+    await websocket.accept()
+    connected_traffic_cameras[camera_id] = websocket
+    
+    print(f"🚦 Traffic camera connected: {camera_id}")
+    
+    try:
+        while True:
+            message = await websocket.receive_text()
+            data = json.loads(message)
+            
+            if data.get("type") == "frame":
+                frame_data = data.get("data", "")
+                
+                if frame_data.startswith("data:image"):
+                    img_data = base64.b64decode(frame_data.split(",")[1])
+                    np_arr = np.frombuffer(img_data, np.uint8)
+                    frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                    
+                    if frame is not None:
+                        # Store the latest frame
+                        _, buffer = cv2.imencode('.jpg', frame)
+                        latest_traffic_frames[camera_id] = buffer.tobytes()
+                        
+                        # Broadcast to connected traffic dashboards
+                        await broadcast_to_traffic_dashboards(camera_id, {
+                            "camera_id": camera_id,
+                            "camera_name": data.get("camera_name", "Unknown"),
+                            "timestamp": data.get("timestamp"),
+                            "status": "streaming"
+                        })
+                        
+    except WebSocketDisconnect:
+        print(f"🚦 Traffic camera disconnected: {camera_id}")
+    except Exception as e:
+        print(f"Traffic camera error: {e}")
+    finally:
+        if camera_id in connected_traffic_cameras:
+            del connected_traffic_cameras[camera_id]
+        if camera_id in latest_traffic_frames:
+            del latest_traffic_frames[camera_id]
+
+
+@app.websocket("/ws/traffic-dashboard")
+async def traffic_dashboard_websocket(websocket: WebSocket):
+    """Handle traffic dashboard connection"""
+    await websocket.accept()
+    connected_traffic_dashboards.add(websocket)
+    
+    print(f"📊 Traffic dashboard connected. Total: {len(connected_traffic_dashboards)}")
+    
+    # Send initial state
+    await websocket.send_json({
+        "type": "init",
+        "cameras": list(connected_traffic_cameras.keys())
+    })
+    
+    try:
+        while True:
+            # Keep connection alive
+            message = await websocket.receive_text()
+            data = json.loads(message)
+            
+            if data.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+                
+    except WebSocketDisconnect:
+        print("📊 Traffic dashboard disconnected")
+    except Exception as e:
+        print(f"Traffic dashboard error: {e}")
+    finally:
+        connected_traffic_dashboards.discard(websocket)
+
+
+async def broadcast_to_traffic_dashboards(camera_id: str, data: dict):
+    """Send updates to all connected traffic dashboards"""
+    if not connected_traffic_dashboards:
+        return
+    
+    message = {
+        "type": "traffic_update",
+        "camera_id": camera_id,
+        "data": data
+    }
+    
+    disconnected = set()
+    for dashboard in connected_traffic_dashboards:
+        try:
+            await dashboard.send_json(message)
+        except:
+            disconnected.add(dashboard)
+    
+    # Clean up disconnected
+    for d in disconnected:
+        connected_traffic_dashboards.discard(d)
+
+
 # ==================== MJPEG STREAM ====================
 
 from fastapi.responses import StreamingResponse
@@ -1468,6 +2166,23 @@ async def video_stream(camera_id: str):
         while True:
             if camera_id in latest_frames:
                 frame = latest_frames[camera_id]
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+            await asyncio.sleep(0.1)
+    
+    return StreamingResponse(
+        generate(),
+        media_type='multipart/x-mixed-replace; boundary=frame'
+    )
+
+
+@app.get("/traffic-stream/{camera_id}")
+async def traffic_video_stream(camera_id: str):
+    """MJPEG stream for a specific traffic camera"""
+    async def generate():
+        while True:
+            if camera_id in latest_traffic_frames:
+                frame = latest_traffic_frames[camera_id]
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
             await asyncio.sleep(0.1)
@@ -1515,7 +2230,7 @@ def generate_ssl_cert():
         subject = issuer = x509.Name([
             x509.NameAttribute(NameOID.COUNTRY_NAME, "IN"),
             x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "Maharashtra"),
-            x509.NameAttribute(NameOID.LOCALITY_NAME, "Aurangabad"),
+            x509.NameAttribute(NameOID.LOCALITY_NAME, "Solapur"),
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CityFlux"),
             x509.NameAttribute(NameOID.COMMON_NAME, ip),
         ])

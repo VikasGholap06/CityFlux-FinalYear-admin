@@ -120,6 +120,16 @@ service cloud.firestore {
     }
 
     // ═══════════════════════════════════════════════════════════
+    // 🚦 TRAFFIC CAMERAS COLLECTION
+    // - Public read so the mobile camera server can fetch the list
+    // - Only admin can create/update/delete traffic cameras
+    // ═══════════════════════════════════════════════════════════
+    match /traffic-cameras/{cameraId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ═══════════════════════════════════════════════════════════
     // 🆘 SOS ALERTS COLLECTION
     // - Any authenticated user can create an SOS alert
     // - All authenticated users can read SOS alerts

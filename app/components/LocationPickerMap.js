@@ -95,10 +95,10 @@ function SearchBox({ onSearch, onSelectResult }) {
 
     setLoading(true);
     try {
-      // Search with bias towards Sambhaji Nagar / Maharashtra region
+      // Search with bias towards Solapur / Maharashtra region
       const response = await fetch(
         `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-          searchQuery + ", Aurangabad, Maharashtra, India"
+            searchQuery + ", Solapur, Maharashtra, India"
         )}&limit=5&addressdetails=1`
       );
       const data = await response.json();
@@ -221,8 +221,8 @@ export default function LocationPickerMap({ onLocationSelect, selectedLocation }
   const [position, setPosition] = useState(selectedLocation || null);
   const [flyToPosition, setFlyToPosition] = useState(null);
   
-  // Sambhaji Nagar center coordinates
-  const sambhajiNagarCenter = [19.8762, 75.3433];
+  // Solapur center coordinates
+  const solapurCenter = [17.6599, 75.9064];
 
   const handleClick = (lat, lng) => {
     setPosition([lat, lng]);
@@ -238,7 +238,7 @@ export default function LocationPickerMap({ onLocationSelect, selectedLocation }
   return (
     <div className="relative">
       <MapContainer
-        center={selectedLocation || sambhajiNagarCenter}
+        center={selectedLocation || solapurCenter}
         zoom={14}
         style={{ height: "350px", width: "100%", borderRadius: "12px" }}
         className="z-0"

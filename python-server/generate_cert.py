@@ -20,7 +20,7 @@ def generate_certificate():
     subject = issuer = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "IN"),
         x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "Maharashtra"),
-        x509.NameAttribute(NameOID.LOCALITY_NAME, "Sambhaji Nagar"),
+        x509.NameAttribute(NameOID.LOCALITY_NAME, "Solapur"),
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CityFlux"),
         x509.NameAttribute(NameOID.COMMON_NAME, "localhost"),
     ])

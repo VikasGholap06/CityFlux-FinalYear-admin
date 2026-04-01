@@ -1,5 +1,5 @@
 # CityFlux - Real-Time Camera & AI Parking Detection Server
-## Chh. Sambhaji Nagar Municipal Corporation
+## Solapur Municipal Corporation
 
 ## 🚀 Features
 - **📱 Mobile Camera Streaming** - Use phone camera for live parking detection

@@ -227,10 +227,10 @@ return(
         </div>
         <div>
           <h1 className="text-xl font-extrabold tracking-wide" style={{color: '#FF9933'}}>
-            छत्रपती संभाजीनगर महानगरपालिका
+            सोलापूर महानगरपालिका
           </h1>
           <p className="text-sm font-semibold" style={{color: '#ffffff'}}>
-            Chhatrapati Sambhajinagar Municipal Corporation • 
+            Solapur Municipal Corporation • 
             <span className="text-[#FF9933] ml-1">Smart City Command Center</span>
           </p>
         </div>
@@ -541,11 +541,11 @@ hover:shadow-xl hover:shadow-green-500/30 transition-all hover:-translate-y-1 cu
   <div className="flex flex-col sm:flex-row justify-between items-center gap-2">
     <div className="flex items-center gap-3">
       <p className="text-xs text-white font-semibold">
-        © 2024 छत्रपती संभाजीनगर <span className="text-[#FF9933]">महानगरपालिका</span>
+        © 2024 सोलापूर <span className="text-[#FF9933]">महानगरपालिका</span>
       </p>
       <span className="text-white/30">|</span>
       <p className="text-xs text-white/80 font-medium">
-        Chhatrapati Sambhajinagar Municipal Corporation
+        Solapur Municipal Corporation
       </p>
     </div>
     <div className="flex items-center gap-2 text-xs text-white/70">

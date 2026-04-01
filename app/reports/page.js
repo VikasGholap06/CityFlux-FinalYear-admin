@@ -79,7 +79,7 @@ return(
 <div className="bg-gradient-to-r from-[#0a1628] via-[#1e3a5f] to-[#0a1628] px-6 py-3 border-t border-white/10">
   <div className="flex justify-between items-center">
     <p className="text-xs text-white/80 font-medium">
-      © 2024 छत्रपती संभाजीनगर <span className="text-[#FF9933]">महानगरपालिका</span>
+      © 2024 सोलापूर <span className="text-[#FF9933]">महानगरपालिका</span>
     </p>
     <p className="text-xs text-white/60 font-medium">
       Powered by <span className="text-[#FF9933] font-bold">Smart City Mission</span>

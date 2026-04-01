@@ -15,7 +15,7 @@ const [reports,setReports] = useState([]);
 const [parkingAreas, setParkingAreas] = useState([]);
 const [filter,setFilter] = useState("all");
 
-const sambhajiNagar = [19.8762, 75.3433]; // Chh. Sambhaji Nagar (Aurangabad)
+const solapur = [17.6599, 75.9064]; // Solapur
 
 useEffect(()=>{
 
@@ -167,7 +167,7 @@ Traffic
 
 
 <MapContainer
-center={sambhajiNagar}
+center={solapur}
 zoom={13}
 style={{height:"500px",width:"100%",borderRadius:"16px"}}
 >

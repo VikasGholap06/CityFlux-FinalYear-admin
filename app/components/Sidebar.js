@@ -20,7 +20,8 @@ export default function Sidebar() {
   const menuItems = [
     { href: "/dashboard", icon: LayoutDashboard, label: "Dashboard", sub: "नियंत्रण पटल" },
     { href: "/parking", icon: ParkingCircle, label: "Parking", sub: "पार्किंग व्यवस्था" },
-    { href: "/cameras", icon: Camera, label: "Live CCTV", sub: "थेट प्रसारण", badge: "LIVE" },
+    { href: "/cameras", icon: Camera, label: "Parking CCTV", sub: "पार्किंग कॅमेरा", badge: "LIVE" },
+    { href: "/traffic-cctv", icon: Camera, label: "Traffic CCTV", sub: "वाहतूक कॅमेरा", badge: "LIVE" },
     { href: "/alerts", icon: AlertTriangle, label: "Violations", sub: "उल्लंघन", badge: "AI" },
     { href: "/reports", icon: FileText, label: "Reports", sub: "तक्रारी" },
   ];
@@ -59,7 +60,7 @@ export default function Sidebar() {
         </div>
 
         <h1 className="text-base font-extrabold text-center tracking-wide" style={{color: '#FF9933', textShadow: '1px 1px 3px rgba(0,0,0,0.5)'}}>
-          छत्रपती संभाजीनगर महानगरपालिका
+          सोलापूर महानगरपालिका
         </h1>
         <div className="flex items-center gap-2 mt-3 px-4 py-1.5 bg-white/10 rounded-full border border-white/20">
           <Shield className="w-3 h-3 text-white" />

@@ -36,14 +36,14 @@ export default function Home() {
 
         {/* Titles */}
         <h1 className="text-2xl font-extrabold text-[#1e40af]">
-          छत्रपती संभाजीनगर
+          सोलापूर
         </h1>
         <h2 className="text-xl font-bold text-[#FF9933] mb-3">
           महानगरपालिका
         </h2>
 
         <p className="text-sm text-gray-700 mb-4 font-semibold">
-          Chhatrapati Sambhajinagar Municipal Corporation
+          Solapur Municipal Corporation
         </p>
 
         {/* Motto */}
@@ -98,7 +98,7 @@ export default function Home() {
       {/* Bottom Bar */}
       <div className="absolute bottom-0 left-0 right-0 bg-[#0a1628]/90 backdrop-blur border-t border-blue-900/50 text-center py-3">
         <p className="text-xs text-blue-200 font-semibold">
-          © 2024 Chhatrapati Sambhajinagar Municipal Corporation
+          © 2024 Solapur Municipal Corporation
         </p>
       </div>
 

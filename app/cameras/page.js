@@ -46,13 +46,13 @@ export default function CamerasPage() {
             <div className="w-1 h-10 bg-[#1e40af] rounded-full"></div>
             <div>
               <h1 className="text-xl font-bold text-[#1e40af] flex items-center gap-2">
-                थेट कॅमेरा • Live CCTV Cameras
+                पार्किंग कॅमेरा • Parking CCTV
                 <span className="px-2 py-0.5 bg-red-100 text-red-700 text-xs font-semibold rounded animate-pulse">
                   LIVE
                 </span>
               </h1>
               <p className="text-sm text-gray-500">
-                Live camera feeds from parking areas with AI-powered vehicle detection
+                Live parking camera feeds with AI-powered vehicle detection
               </p>
             </div>
           </div>
