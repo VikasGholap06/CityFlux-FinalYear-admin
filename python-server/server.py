@@ -23,17 +23,131 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Optional
+from dataclasses import dataclass
+from enum import Enum
 
 import cv2
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 import httpx  # For Firebase REST API
+
+
+# ==================== USB WEBCAM SUPPORT ====================
+
+class CameraMode(Enum):
+    PARKING = "parking"
+    TRAFFIC = "traffic"
+
+@dataclass
+class WebcamDevice:
+    index: int
+    name: str
+    available: bool
+
+class WebcamManager:
+    """Manages USB webcam devices for direct detection"""
+    
+    def __init__(self):
+        self.active_cameras: Dict[str, cv2.VideoCapture] = {}
+        self.camera_running: Dict[str, bool] = {}
+        self.camera_info: Dict[str, dict] = {}
+    
+    def enumerate_devices(self) -> List[WebcamDevice]:
+        """Find all available webcam devices"""
+        devices = []
+        
+        for i in range(6):
+            cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+            
+            if cap.isOpened():
+                try:
+                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    name = f"USB Camera {i} ({width}x{height})"
+                except:
+                    name = f"Camera {i}"
+                
+                devices.append(WebcamDevice(index=i, name=name, available=True))
+                cap.release()
+            else:
+                cap.release()
+        
+        return devices
+    
+    def start_camera(self, camera_id: str, device_index: int, mode: CameraMode,
+                     target_id: str, target_name: str, total_slots: int = 20) -> bool:
+        """Start streaming from a webcam"""
+        if camera_id in self.active_cameras:
+            print(f"⚠️ Camera {camera_id} already active")
+            return False
+        
+        # Check if this device is already in use by another camera_id
+        for cid, info in self.camera_info.items():
+            if info.get("device_index") == device_index:
+                print(f"⚠️ Device {device_index} already in use by {cid}")
+                # Allow same device for different modes
+                # return False
+        
+        cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
+        
+        if not cap.isOpened():
+            print(f"❌ Failed to open camera device {device_index}")
+            return False
+        
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        
+        self.active_cameras[camera_id] = cap
+        self.camera_running[camera_id] = True
+        self.camera_info[camera_id] = {
+            "device_index": device_index,
+            "mode": mode.value,
+            "target_id": target_id,
+            "target_name": target_name,
+            "total_slots": total_slots,
+            "started_at": datetime.now().isoformat()
+        }
+        
+        print(f"✅ USB Webcam started: {camera_id} (Device {device_index}, Mode: {mode.value})")
+        return True
+    
+    def stop_camera(self, camera_id: str) -> bool:
+        """Stop a webcam stream"""
+        if camera_id not in self.active_cameras:
+            return False
+        
+        self.camera_running[camera_id] = False
+        
+        cap = self.active_cameras.pop(camera_id, None)
+        if cap:
+            cap.release()
+        
+        self.camera_info.pop(camera_id, None)
+        print(f"⏹️ USB Webcam stopped: {camera_id}")
+        return True
+    
+    def read_frame(self, camera_id: str) -> Optional[np.ndarray]:
+        """Read a single frame"""
+        if camera_id not in self.active_cameras:
+            return None
+        
+        ret, frame = self.active_cameras[camera_id].read()
+        return frame if ret else None
+    
+    def get_active_cameras(self) -> List[dict]:
+        """Get list of active camera streams"""
+        return [{"camera_id": cid, **info} for cid, info in self.camera_info.items()]
+
+# Global webcam manager
+webcam_manager = WebcamManager()
 
 # ==================== FIREBASE CONFIG ====================
 
@@ -564,9 +678,74 @@ connected_traffic_cameras: Dict[str, WebSocket] = {}
 latest_traffic_frames: Dict[str, bytes] = {}
 connected_traffic_dashboards: Set[WebSocket] = set()
 
+# Illegal parking violation tracking
+previous_vehicle_counts: Dict[str, int] = {}  # Track previous vehicle count per parking area
+violation_cooldown: Dict[str, float] = {}  # Cooldown to avoid spam violations
+
 # Violation Detector
 from parking_ai import ViolationDetector, upload_violation_to_firebase
 violation_detector = ViolationDetector()
+
+# ILLEGAL_PARKING_FINE constant
+ILLEGAL_PARKING_FINE = 200  # Rs. 200 fine for illegal parking
+
+async def create_illegal_parking_violation(
+    parking_id: str, 
+    parking_name: str, 
+    total_slots: int, 
+    current_vehicles: int,
+    frame: any = None
+):
+    """
+    Create an illegal parking violation when parking is full and new vehicle enters
+    """
+    import time
+    global violation_cooldown
+    
+    # Check cooldown (30 seconds between violations for same area)
+    current_time = time.time()
+    last_violation = violation_cooldown.get(parking_id, 0)
+    if current_time - last_violation < 30:
+        return False  # Still in cooldown
+    
+    # Create violation data
+    violation = {
+        "actionType": "fine",
+        "address": f"Parking Area: {parking_name}",
+        "description": f"Illegal parking detected. Area is full ({total_slots} slots occupied) but new vehicle entered.",
+        "fineAmount": ILLEGAL_PARKING_FINE,
+        "latitude": 19.8798401,  # Default coordinates - should be from parking area
+        "longitude": 75.3564203,
+        "note": f"Auto-detected by AI. Parking capacity exceeded. {current_vehicles} vehicles detected in {total_slots} slot area.",
+        "officerId": "SYSTEM_AI_CAMERA",
+        "status": "Active",
+        "vehicleInfo": f"Unknown-{parking_id[:8]}-{int(current_time)}",  # Generate temp vehicle ID
+        "violationType": "illegal_parking",
+        "parkingAreaId": parking_id,
+        "parkingAreaName": parking_name,
+        "totalSlots": total_slots,
+        "detectedVehicles": current_vehicles,
+    }
+    
+    # Encode frame as evidence if available
+    evidence_b64 = ""
+    if frame is not None:
+        try:
+            _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            evidence_b64 = base64.b64encode(buffer).decode('utf-8')
+        except:
+            pass
+    
+    # Upload to Firebase
+    success = await upload_violation_to_firebase(violation, evidence_b64)
+    
+    if success:
+        violation_cooldown[parking_id] = current_time
+        print(f"🚨 ILLEGAL PARKING VIOLATION created for {parking_name}!")
+        print(f"   💰 Fine: Rs. {ILLEGAL_PARKING_FINE}")
+        print(f"   🚗 Vehicles: {current_vehicles}/{total_slots}")
+    
+    return success
 
 # Default parking info
 DEFAULT_PARKING = {
@@ -1702,10 +1881,837 @@ async def get_traffic_cameras():
     return {"cameras": cameras, "count": len(cameras)}
 
 
+# ==================== USB WEBCAM ENDPOINTS ====================
+
+@app.get("/api/webcams")
+async def list_webcams():
+    """List available USB webcam devices"""
+    devices = webcam_manager.enumerate_devices()
+    return {
+        "devices": [{"index": d.index, "name": d.name, "available": d.available} for d in devices],
+        "count": len(devices)
+    }
+
+
+@app.get("/api/active-webcams")
+async def list_active_webcams():
+    """List currently active webcam streams"""
+    return {
+        "cameras": webcam_manager.get_active_cameras(),
+        "count": len(webcam_manager.active_cameras)
+    }
+
+
+async def process_webcam_stream(camera_id: str):
+    """Background task to continuously process webcam frames and broadcast updates"""
+    print(f"🎥 Starting background processing for {camera_id}")
+    
+    while camera_id in webcam_manager.active_cameras:
+        try:
+            frame = webcam_manager.read_frame(camera_id)
+            
+            if frame is None:
+                await asyncio.sleep(0.1)
+                continue
+            
+            info = webcam_manager.camera_info.get(camera_id, {})
+            mode = info.get("mode", "parking")
+            target_name = info.get("target_name", "Unknown")
+            total_slots = info.get("total_slots", 20)
+            target_id = info.get("target_id", "")
+            
+            # AI Detection
+            detections = parking_ai.detect_vehicles(frame)
+            
+            # Calculate stats
+            occupied_slots = 0
+            vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
+            
+            for det in detections:
+                v_type = det.get("type", "car")
+                slot_size = det.get("slot_size", 1)
+                occupied_slots += slot_size
+                if v_type in vehicle_counts:
+                    vehicle_counts[v_type] += 1
+            
+            occupied = int(min(total_slots, round(occupied_slots)))
+            available = max(0, total_slots - occupied)
+            
+            # === ILLEGAL PARKING DETECTION ===
+            # Check if parking is full and new vehicle entered
+            if mode == "parking":
+                current_vehicle_count = len(detections)
+                prev_count = previous_vehicle_counts.get(target_id, 0)
+                
+                # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
+                if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
+                    print(f"🚨 ILLEGAL PARKING DETECTED at {target_name}!")
+                    print(f"   Available: {available}, Vehicles: {prev_count} → {current_vehicle_count}")
+                    
+                    # Create violation asynchronously (don't wait)
+                    asyncio.create_task(create_illegal_parking_violation(
+                        parking_id=target_id,
+                        parking_name=target_name,
+                        total_slots=total_slots,
+                        current_vehicles=current_vehicle_count,
+                        frame=frame  # Use original frame as evidence
+                    ))
+                
+                # Update previous count
+                previous_vehicle_counts[target_id] = current_vehicle_count
+            
+            # Draw overlay
+            processed_frame = parking_ai.draw_professional_overlay(
+                frame, detections, {
+                    "total_slots": total_slots,
+                    "occupied": occupied,
+                    "available": available,
+                    "vehicle_counts": vehicle_counts,
+                    "name": f"[WEBCAM] {target_name}"
+                }
+            )
+            
+            # Encode frame
+            _, buffer = cv2.imencode('.jpg', processed_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            frame_bytes = buffer.tobytes()
+            
+            # Store with target_id for dashboard
+            if mode == "parking":
+                latest_frames[target_id] = frame_bytes
+                latest_frames[camera_id] = frame_bytes
+            else:
+                latest_traffic_frames[target_id] = frame_bytes
+                latest_traffic_frames[camera_id] = frame_bytes
+            
+            # Encode to base64 for WebSocket
+            processed_b64 = base64.b64encode(buffer).decode('utf-8')
+            
+            # Broadcast to dashboards
+            if mode == "parking":
+                await broadcast_to_dashboards(target_id, {
+                    "parking_id": target_id,
+                    "parking_name": target_name,
+                    "vehicle_count": len(detections),
+                    "occupied": occupied,
+                    "available": available,
+                    "total_slots": total_slots,
+                    "occupancy_rate": round((occupied / total_slots) * 100) if total_slots > 0 else 0,
+                    "vehicle_counts": vehicle_counts,
+                    "detections": detections,
+                    "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
+                    "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
+                    "timestamp": datetime.now().isoformat(),
+                    "camera_source": "USB_WEBCAM"
+                })
+                
+                # Update Firebase periodically
+                if parking_ai.frame_count % 10 == 0:
+                    await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                
+                # Update parking data
+                if target_id in parking_data:
+                    parking_data[target_id]["camera_connected"] = True
+                else:
+                    parking_data[target_id] = {
+                        "id": target_id,
+                        "name": target_name,
+                        "total_slots": total_slots,
+                        "occupied": occupied,
+                        "available": available,
+                        "camera_connected": True
+                    }
+            else:
+                # Traffic mode
+                await broadcast_to_traffic_dashboards(target_id, {
+                    "camera_id": target_id,
+                    "camera_name": target_name,
+                    "vehicle_count": len(detections),
+                    "vehicle_counts": vehicle_counts,
+                    "detections": detections,
+                    "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
+                    "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
+                    "timestamp": datetime.now().isoformat(),
+                    "status": "streaming",
+                    "camera_source": "USB_WEBCAM"
+                })
+                
+                # Mark as connected
+                connected_traffic_cameras[target_id] = None
+            
+        except Exception as e:
+            print(f"❌ Webcam processing error for {camera_id}: {e}")
+        
+        await asyncio.sleep(0.1)  # ~10 FPS for background task
+    
+    print(f"⏹️ Background processing stopped for {camera_id}")
+
+
+@app.post("/api/start-webcam")
+async def start_webcam(
+    device_index: int = Query(..., description="Webcam device index (0, 1, 2...)"),
+    mode: str = Query(..., description="parking or traffic"),
+    target_id: str = Query(..., description="Parking area ID or Traffic camera ID"),
+    target_name: str = Query("", description="Name for display"),
+    total_slots: int = Query(20, description="Total parking slots (for parking mode)")
+):
+    """Start USB webcam stream for detection"""
+    camera_mode = CameraMode.PARKING if mode == "parking" else CameraMode.TRAFFIC
+    camera_id = f"webcam_{mode}_{target_id}"
+    
+    success = webcam_manager.start_camera(
+        camera_id=camera_id,
+        device_index=device_index,
+        mode=camera_mode,
+        target_id=target_id,
+        target_name=target_name,
+        total_slots=total_slots
+    )
+    
+    if success:
+        # Mark camera as connected in dashboard
+        if mode == "parking":
+            connected_cameras[target_id] = None  # Mark as connected (no WebSocket for webcam)
+            parking_data[target_id] = {
+                "id": target_id,
+                "name": target_name,
+                "total_slots": total_slots,
+                "occupied": 0,
+                "available": total_slots,
+                "camera_connected": True,
+                "camera_source": "USB_WEBCAM"
+            }
+        else:
+            # Mark traffic camera as connected
+            connected_traffic_cameras[target_id] = None
+            print(f"✅ Traffic camera {target_id} marked as connected")
+            
+            # Send initial WebSocket message to dashboards
+            asyncio.create_task(broadcast_to_traffic_dashboards(target_id, {
+                "camera_id": target_id,
+                "camera_name": target_name,
+                "vehicle_count": 0,
+                "vehicle_counts": {},
+                "detections": [],
+                "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
+                "timestamp": datetime.now().isoformat(),
+                "status": "connected",
+                "camera_source": "USB_WEBCAM"
+            }))
+        
+        # Start background processing task
+        asyncio.create_task(process_webcam_stream(camera_id))
+        
+        return {"success": True, "camera_id": camera_id, "target_id": target_id, "message": f"Webcam started for {mode} detection"}
+    else:
+        # Check what went wrong
+        error_msg = "Failed to start webcam"
+        
+        # Check if camera_id already exists
+        if f"webcam_{mode}_{target_id}" in webcam_manager.active_cameras:
+            error_msg = f"This {mode} camera is already running. Stop it first."
+        # Check if device is in use
+        elif not any(info.get("device_index") == device_index for info in webcam_manager.camera_info.values()):
+            error_msg = f"Camera device {device_index} could not be opened. Check if another app is using it (Chrome, Teams, Camera app)."
+        else:
+            error_msg = f"Device {device_index} may be in use by another stream."
+        
+        print(f"❌ Failed to start webcam: {error_msg}")
+        raise HTTPException(status_code=400, detail=error_msg)
+
+
+@app.post("/api/stop-webcam")
+async def stop_webcam(camera_id: str = Query(...)):
+    """Stop a USB webcam stream"""
+    # Extract target_id from camera_id
+    info = webcam_manager.camera_info.get(camera_id, {})
+    target_id = info.get("target_id", "")
+    mode = info.get("mode", "parking")
+    
+    success = webcam_manager.stop_camera(camera_id)
+    
+    if success and target_id:
+        # Mark as disconnected
+        if mode == "parking":
+            if target_id in connected_cameras:
+                del connected_cameras[target_id]
+            if target_id in parking_data:
+                parking_data[target_id]["camera_connected"] = False
+        else:
+            if target_id in connected_traffic_cameras:
+                del connected_traffic_cameras[target_id]
+    
+    return {"success": success, "camera_id": camera_id}
+
+
+@app.get("/webcam-stream/{camera_id}")
+async def webcam_mjpeg_stream(camera_id: str):
+    """MJPEG stream from USB webcam with AI detection overlay"""
+    from fastapi.responses import StreamingResponse
+    
+    async def generate():
+        while camera_id in webcam_manager.active_cameras:
+            try:
+                frame = webcam_manager.read_frame(camera_id)
+                
+                if frame is None:
+                    await asyncio.sleep(0.1)
+                    continue
+                
+                info = webcam_manager.camera_info.get(camera_id, {})
+                mode = info.get("mode", "parking")
+                target_name = info.get("target_name", "Unknown")
+                total_slots = info.get("total_slots", 20)
+                target_id = info.get("target_id", "")
+                
+                # AI Detection
+                detections = parking_ai.detect_vehicles(frame)
+                
+                # Calculate stats
+                occupied_slots = 0
+                vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
+                
+                for det in detections:
+                    v_type = det.get("type", "car")
+                    slot_size = det.get("slot_size", 1)
+                    occupied_slots += slot_size
+                    if v_type in vehicle_counts:
+                        vehicle_counts[v_type] += 1
+                
+                occupied = int(min(total_slots, round(occupied_slots)))
+                available = max(0, total_slots - occupied)
+                
+                # === ILLEGAL PARKING DETECTION (MJPEG Stream) ===
+                if mode == "parking":
+                    current_vehicle_count = len(detections)
+                    prev_count = previous_vehicle_counts.get(target_id, 0)
+                    
+                    # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
+                    if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
+                        print(f"🚨 ILLEGAL PARKING (MJPEG) at {target_name}!")
+                        asyncio.create_task(create_illegal_parking_violation(
+                            parking_id=target_id,
+                            parking_name=target_name,
+                            total_slots=total_slots,
+                            current_vehicles=current_vehicle_count,
+                            frame=frame
+                        ))
+                    
+                    previous_vehicle_counts[target_id] = current_vehicle_count
+                
+                # Draw overlay
+                processed_frame = parking_ai.draw_professional_overlay(
+                    frame, detections, {
+                        "total_slots": total_slots,
+                        "occupied": occupied,
+                        "available": available,
+                        "vehicle_counts": vehicle_counts,
+                        "name": f"[WEBCAM] {target_name}"
+                    }
+                )
+                
+                # Encode frame
+                _, buffer = cv2.imencode('.jpg', processed_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                frame_bytes = buffer.tobytes()
+                
+                # IMPORTANT: Store with target_id (actual parking/traffic ID) for dashboard
+                if mode == "parking":
+                    latest_frames[target_id] = frame_bytes
+                    # Also store with camera_id for webcam control panel
+                    latest_frames[camera_id] = frame_bytes
+                else:
+                    latest_traffic_frames[target_id] = frame_bytes
+                    latest_traffic_frames[camera_id] = frame_bytes
+                
+                # Encode processed frame to base64 for WebSocket
+                processed_b64 = base64.b64encode(buffer).decode('utf-8')
+                
+                # Broadcast to dashboards with WebSocket (use target_id for dashboard)
+                if mode == "parking":
+                    await broadcast_to_dashboards(target_id, {
+                        "parking_id": target_id,
+                        "parking_name": target_name,
+                        "vehicle_count": len(detections),
+                        "occupied": occupied,
+                        "available": available,
+                        "total_slots": total_slots,
+                        "occupancy_rate": round((occupied / total_slots) * 100) if total_slots > 0 else 0,
+                        "vehicle_counts": vehicle_counts,
+                        "detections": detections,
+                        "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
+                        "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
+                        "timestamp": datetime.now().isoformat(),
+                        "camera_source": "USB_WEBCAM"
+                    })
+                else:
+                    # Traffic mode - broadcast to traffic dashboards
+                    await broadcast_to_traffic_dashboards(target_id, {
+                        "camera_id": target_id,
+                        "camera_name": target_name,
+                        "vehicle_count": len(detections),
+                        "vehicle_counts": vehicle_counts,
+                        "detections": detections,
+                        "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
+                        "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
+                        "timestamp": datetime.now().isoformat(),
+                        "status": "streaming",
+                        "camera_source": "USB_WEBCAM"
+                    })
+                
+                # Update Firebase periodically
+                if mode == "parking" and parking_ai.frame_count % 10 == 0:
+                    await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                
+                # Mark camera as connected
+                if mode == "parking":
+                    if target_id in parking_data:
+                        parking_data[target_id]["camera_connected"] = True
+                    else:
+                        parking_data[target_id] = {
+                            "id": target_id,
+                            "name": target_name,
+                            "total_slots": total_slots,
+                            "occupied": occupied,
+                            "available": available,
+                            "camera_connected": True
+                        }
+                else:
+                    # Mark traffic camera as connected
+                    connected_traffic_cameras[target_id] = None
+                
+                yield (b'--frame\r\n'
+                       b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+                
+            except Exception as e:
+                print(f"Webcam stream error: {e}")
+                await asyncio.sleep(0.1)
+            
+            await asyncio.sleep(0.033)  # ~30 FPS
+    
+    return StreamingResponse(
+        generate(),
+        media_type='multipart/x-mixed-replace; boundary=frame'
+    )
+
+
 @app.get("/traffic", response_class=HTMLResponse)
 async def traffic_camera_page():
     """Mobile traffic camera page"""
     return HTMLResponse(content=MOBILE_TRAFFIC_HTML)
+
+
+# ==================== WEBCAM CONTROL PAGE ====================
+
+WEBCAM_CONTROL_HTML = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>🎥 CityFlux USB Webcam Control</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+            min-height: 100vh;
+            color: white;
+            padding: 20px;
+        }
+        .header {
+            text-align: center;
+            margin-bottom: 30px;
+            padding: 20px;
+            background: rgba(0,0,0,0.3);
+            border-radius: 15px;
+        }
+        .header h1 {
+            font-size: 2em;
+            background: linear-gradient(90deg, #00ff88, #00d4ff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin-bottom: 10px;
+        }
+        .container { max-width: 1200px; margin: 0 auto; }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+        .card {
+            background: rgba(255,255,255,0.1);
+            border-radius: 15px;
+            padding: 20px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .card h2 {
+            color: #00ff88;
+            margin-bottom: 15px;
+        }
+        .form-group { margin-bottom: 15px; }
+        .form-group label {
+            display: block;
+            margin-bottom: 5px;
+            color: #888;
+        }
+        select, input {
+            width: 100%;
+            padding: 12px;
+            border-radius: 8px;
+            border: 2px solid #333;
+            background: rgba(0,0,0,0.5);
+            color: white;
+            font-size: 1em;
+        }
+        select:focus, input:focus {
+            border-color: #00ff88;
+            outline: none;
+        }
+        .btn {
+            padding: 15px 30px;
+            border: none;
+            border-radius: 10px;
+            font-size: 1em;
+            font-weight: bold;
+            cursor: pointer;
+            width: 100%;
+            margin-top: 10px;
+            transition: all 0.3s;
+        }
+        .btn-primary {
+            background: linear-gradient(135deg, #00ff88 0%, #00d4ff 100%);
+            color: #000;
+        }
+        .btn-danger {
+            background: linear-gradient(135deg, #ff4444 0%, #ff6b6b 100%);
+            color: white;
+        }
+        .btn-secondary {
+            background: linear-gradient(135deg, #ff6b00 0%, #ff0000 100%);
+            color: white;
+        }
+        .btn:hover { transform: translateY(-2px); }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .video-container {
+            width: 100%;
+            aspect-ratio: 16/9;
+            background: #000;
+            border-radius: 10px;
+            overflow: hidden;
+            margin-bottom: 15px;
+        }
+        .video-container img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+        }
+        .status-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 5px 12px;
+            border-radius: 20px;
+            font-size: 0.85em;
+        }
+        .status-badge.online {
+            background: rgba(0, 255, 136, 0.2);
+            color: #00ff88;
+        }
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #00ff88;
+            animation: pulse 1s infinite;
+        }
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .device-item {
+            display: flex;
+            justify-content: space-between;
+            padding: 10px;
+            background: rgba(0,0,0,0.3);
+            border-radius: 8px;
+            margin-bottom: 8px;
+        }
+        .stream-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 15px;
+            background: rgba(0,255,136,0.1);
+            border-radius: 10px;
+            margin-bottom: 10px;
+            border-left: 4px solid #00ff88;
+        }
+        #log {
+            background: rgba(0,0,0,0.5);
+            padding: 15px;
+            border-radius: 10px;
+            font-family: monospace;
+            max-height: 150px;
+            overflow-y: auto;
+        }
+        .log-entry { padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
+        .log-entry.success { color: #00ff88; }
+        .log-entry.error { color: #ff4444; }
+        .log-entry.info { color: #00d4ff; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎥 CityFlux USB Webcam Control</h1>
+            <p>Zebion Webcam / CCTV Detection for Traffic & Parking</p>
+            <div style="margin-top: 10px;">
+                <span class="status-badge online" id="serverStatus">
+                    <span class="status-dot"></span>
+                    <span id="aiStatus">Checking...</span>
+                </span>
+            </div>
+        </div>
+        
+        <div class="grid">
+            <div class="card">
+                <h2>📷 USB Webcam Devices</h2>
+                <button class="btn btn-secondary" onclick="refreshDevices()">🔄 Scan for Webcams</button>
+                <div id="deviceList" style="margin-top: 15px;">
+                    <p style="color: #888;">Click scan to find webcams...</p>
+                </div>
+            </div>
+            
+            <div class="card">
+                <h2>🅿️ Parking Detection</h2>
+                <div class="form-group">
+                    <label>Select Webcam</label>
+                    <select id="parkingWebcam"><option value="">-- Scan first --</option></select>
+                </div>
+                <div class="form-group">
+                    <label>Select Parking Area</label>
+                    <select id="parkingArea"><option value="">-- Loading... --</option></select>
+                </div>
+                <button class="btn btn-primary" onclick="startParking()">▶️ Start Parking Detection</button>
+            </div>
+            
+            <div class="card">
+                <h2>🚦 Traffic Detection</h2>
+                <div class="form-group">
+                    <label>Select Webcam</label>
+                    <select id="trafficWebcam"><option value="">-- Scan first --</option></select>
+                </div>
+                <div class="form-group">
+                    <label>Select Traffic Camera</label>
+                    <select id="trafficCamera"><option value="">-- Loading... --</option></select>
+                </div>
+                <button class="btn btn-secondary" onclick="startTraffic()">▶️ Start Traffic Detection</button>
+            </div>
+        </div>
+        
+        <div class="card">
+            <h2>📡 Active Webcam Streams</h2>
+            <div id="activeStreams"><p style="color: #888;">No active streams</p></div>
+        </div>
+        
+        <div class="card" id="previewCard" style="display: none;">
+            <h2>📺 Live Preview</h2>
+            <div class="video-container">
+                <img id="previewImg" src="" alt="Live Preview">
+            </div>
+            <button class="btn btn-danger" onclick="stopCurrent()">⏹️ Stop Stream</button>
+        </div>
+        
+        <div class="card">
+            <h2>📋 Log</h2>
+            <div id="log"></div>
+        </div>
+    </div>
+    
+    <script>
+        let currentStreamId = null;
+        let parkingAreas = [];
+        let trafficCameras = [];
+        
+        document.addEventListener('DOMContentLoaded', () => {
+            checkStatus();
+            loadParkingAreas();
+            loadTrafficCameras();
+            refreshDevices();
+            setInterval(loadActiveStreams, 3000);
+        });
+        
+        function log(msg, type = 'info') {
+            const el = document.getElementById('log');
+            el.innerHTML = `<div class="log-entry ${type}">[${new Date().toLocaleTimeString()}] ${msg}</div>` + el.innerHTML;
+        }
+        
+        async function checkStatus() {
+            try {
+                const r = await fetch('/api/status');
+                const d = await r.json();
+                document.getElementById('aiStatus').textContent = d.ai_engine + ' Ready';
+            } catch (e) {
+                document.getElementById('aiStatus').textContent = 'Offline';
+            }
+        }
+        
+        async function refreshDevices() {
+            log('Scanning USB webcams...', 'info');
+            try {
+                const r = await fetch('/api/webcams');
+                const d = await r.json();
+                const devices = d.devices || [];
+                
+                const list = document.getElementById('deviceList');
+                const ps = document.getElementById('parkingWebcam');
+                const ts = document.getElementById('trafficWebcam');
+                
+                if (devices.length === 0) {
+                    list.innerHTML = '<p style="color:#ff4444;">No webcams found</p>';
+                    ps.innerHTML = '<option value="">No webcams</option>';
+                    ts.innerHTML = '<option value="">No webcams</option>';
+                    log('No webcams detected', 'error');
+                    return;
+                }
+                
+                list.innerHTML = devices.map(d => 
+                    `<div class="device-item"><span>📷 ${d.name}</span><span style="color:#00ff88;">Index: ${d.index}</span></div>`
+                ).join('');
+                
+                const opts = '<option value="">-- Select --</option>' + 
+                    devices.map(d => `<option value="${d.index}">${d.name}</option>`).join('');
+                ps.innerHTML = opts;
+                ts.innerHTML = opts;
+                
+                log(`Found ${devices.length} webcam(s)`, 'success');
+            } catch (e) {
+                log('Scan failed: ' + e.message, 'error');
+            }
+        }
+        
+        async function loadParkingAreas() {
+            try {
+                const r = await fetch('/api/parking-areas');
+                const d = await r.json();
+                parkingAreas = d.parking_areas || [];
+                
+                const sel = document.getElementById('parkingArea');
+                sel.innerHTML = '<option value="">-- Select --</option>' +
+                    parkingAreas.map(p => `<option value="${p.id}" data-name="${p.name}" data-slots="${p.totalSlots}">${p.name} (${p.totalSlots} slots)</option>`).join('');
+            } catch (e) { log('Load parking failed', 'error'); }
+        }
+        
+        async function loadTrafficCameras() {
+            try {
+                const r = await fetch('/api/traffic-cameras');
+                const d = await r.json();
+                trafficCameras = d.cameras || [];
+                
+                const sel = document.getElementById('trafficCamera');
+                sel.innerHTML = '<option value="">-- Select --</option>' +
+                    trafficCameras.map(c => `<option value="${c.id}" data-name="${c.name}">${c.name} - ${c.location || ''}</option>`).join('');
+            } catch (e) { log('Load traffic failed', 'error'); }
+        }
+        
+        async function loadActiveStreams() {
+            try {
+                const r = await fetch('/api/active-webcams');
+                const d = await r.json();
+                const el = document.getElementById('activeStreams');
+                
+                if (d.cameras.length === 0) {
+                    el.innerHTML = '<p style="color:#888;">No active streams</p>';
+                    return;
+                }
+                
+                el.innerHTML = d.cameras.map(c => `
+                    <div class="stream-item">
+                        <div>
+                            <strong>${c.mode === 'parking' ? '🅿️' : '🚦'} ${c.target_name}</strong><br>
+                            <small>Device ${c.device_index}</small>
+                        </div>
+                        <button class="btn btn-danger" style="width:auto;padding:8px 15px;" onclick="stopStream('${c.camera_id}')">⏹️</button>
+                    </div>
+                `).join('');
+            } catch (e) {}
+        }
+        
+        async function startParking() {
+            const idx = document.getElementById('parkingWebcam').value;
+            const sel = document.getElementById('parkingArea');
+            const id = sel.value;
+            const name = sel.options[sel.selectedIndex]?.dataset?.name || '';
+            const slots = sel.options[sel.selectedIndex]?.dataset?.slots || 20;
+            
+            if (!idx || !id) { alert('Select webcam and parking area'); return; }
+            
+            try {
+                const r = await fetch(`/api/start-webcam?device_index=${idx}&mode=parking&target_id=${id}&target_name=${encodeURIComponent(name)}&total_slots=${slots}`, { method: 'POST' });
+                const d = await r.json();
+                
+                if (d.success) {
+                    log(`Started parking detection: ${name}`, 'success');
+                    currentStreamId = d.camera_id;
+                    showPreview(d.camera_id);
+                    loadActiveStreams();
+                } else { log('Failed to start', 'error'); }
+            } catch (e) { log('Error: ' + e.message, 'error'); }
+        }
+        
+        async function startTraffic() {
+            const idx = document.getElementById('trafficWebcam').value;
+            const sel = document.getElementById('trafficCamera');
+            const id = sel.value;
+            const name = sel.options[sel.selectedIndex]?.dataset?.name || '';
+            
+            if (!idx || !id) { alert('Select webcam and traffic camera'); return; }
+            
+            try {
+                const r = await fetch(`/api/start-webcam?device_index=${idx}&mode=traffic&target_id=${id}&target_name=${encodeURIComponent(name)}`, { method: 'POST' });
+                const d = await r.json();
+                
+                if (d.success) {
+                    log(`Started traffic detection: ${name}`, 'success');
+                    currentStreamId = d.camera_id;
+                    showPreview(d.camera_id);
+                    loadActiveStreams();
+                } else { log('Failed to start', 'error'); }
+            } catch (e) { log('Error: ' + e.message, 'error'); }
+        }
+        
+        async function stopStream(cid) {
+            try {
+                await fetch(`/api/stop-webcam?camera_id=${cid}`, { method: 'POST' });
+                log('Stream stopped', 'success');
+                if (currentStreamId === cid) hidePreview();
+                loadActiveStreams();
+            } catch (e) { log('Stop failed', 'error'); }
+        }
+        
+        function stopCurrent() { if (currentStreamId) stopStream(currentStreamId); }
+        
+        function showPreview(cid) {
+            document.getElementById('previewCard').style.display = 'block';
+            document.getElementById('previewImg').src = `/webcam-stream/${cid}`;
+        }
+        
+        function hidePreview() {
+            document.getElementById('previewCard').style.display = 'none';
+            document.getElementById('previewImg').src = '';
+            currentStreamId = null;
+        }
+    </script>
+</body>
+</html>
+'''
+
+
+@app.get("/webcam", response_class=HTMLResponse)
+async def webcam_control_page():
+    """USB Webcam control panel"""
+    return HTMLResponse(content=WEBCAM_CONTROL_HTML)
 
 
 # ==================== WEBSOCKET HANDLERS ====================
@@ -1782,6 +2788,24 @@ async def camera_websocket_with_parking(websocket: WebSocket, parking_id: str):
                         
                         occupied = int(min(total_slots, round(occupied_slots)))
                         available = max(0, total_slots - occupied)
+                        
+                        # === ILLEGAL PARKING DETECTION ===
+                        current_vehicle_count = len(detections)
+                        prev_count = previous_vehicle_counts.get(parking_id, 0)
+                        
+                        # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
+                        if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
+                            print(f"🚨 ILLEGAL PARKING DETECTED (Mobile) at {parking_name}!")
+                            asyncio.create_task(create_illegal_parking_violation(
+                                parking_id=parking_id,
+                                parking_name=parking_name,
+                                total_slots=total_slots,
+                                current_vehicles=current_vehicle_count,
+                                frame=frame
+                            ))
+                        
+                        # Update previous count
+                        previous_vehicle_counts[parking_id] = current_vehicle_count
                         
                         # Draw overlay
                         processed_frame = parking_ai.draw_professional_overlay(
@@ -1940,6 +2964,23 @@ async def camera_websocket(websocket: WebSocket):
                         # Round up occupied slots
                         occupied = int(min(total_slots, round(occupied_slots)))
                         available = max(0, total_slots - occupied)
+                        
+                        # === ILLEGAL PARKING DETECTION ===
+                        current_vehicle_count = len(detections)
+                        prev_count = previous_vehicle_counts.get(camera_id, 0)
+                        
+                        # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
+                        if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
+                            print(f"🚨 ILLEGAL PARKING (Stream) at {camera_id}!")
+                            asyncio.create_task(create_illegal_parking_violation(
+                                parking_id=camera_id,
+                                parking_name=parking_data.get(camera_id, {}).get("name", camera_id),
+                                total_slots=total_slots,
+                                current_vehicles=current_vehicle_count,
+                                frame=frame
+                            ))
+                        
+                        previous_vehicle_counts[camera_id] = current_vehicle_count
                         
                         # Draw professional overlay
                         processed_frame = parking_ai.draw_professional_overlay(
@@ -2287,12 +3328,25 @@ if __name__ == "__main__":
     print(f"🌐 Local IP: {ip}")
     print("="*60)
     
+    # Enumerate webcams at startup
+    print("\n📷 Scanning for USB webcams...")
+    devices = webcam_manager.enumerate_devices()
+    if devices:
+        for d in devices:
+            print(f"   ✅ [{d.index}] {d.name}")
+    else:
+        print("   ⚠️ No USB webcams detected")
+    
     # Generate SSL for HTTPS
     ssl_available = generate_ssl_cert()
     
     if ssl_available:
+        print(f"\n🎥 USB WEBCAM CONTROL:")
+        print(f"   https://{ip}:8000/webcam")
         print(f"\n📱 MOBILE CAMERA URL:")
         print(f"   https://{ip}:8000/camera")
+        print(f"\n🚦 TRAFFIC CAMERA URL:")
+        print(f"   https://{ip}:8000/traffic")
         print(f"\n📊 DASHBOARD WEBSOCKET:")
         print(f"   wss://{ip}:8000/ws/dashboard")
         print(f"\n📚 API DOCS:")
@@ -2313,6 +3367,7 @@ if __name__ == "__main__":
     else:
         print(f"\n⚠️ Running in HTTP mode (mobile camera won't work)")
         print(f"📱 Install 'cryptography' for HTTPS: pip install cryptography")
-        print(f"\n🌐 Local URL: http://localhost:8000")
+        print(f"\n🎥 USB WEBCAM CONTROL: http://localhost:8000/webcam")
+        print(f"🌐 Local URL: http://localhost:8000")
         
         uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")

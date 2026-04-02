@@ -557,6 +557,7 @@ async def upload_violation_to_firebase(violation: Dict, evidence_b64: str = "") 
     """
     Upload violation to Firebase Firestore
     """
+    from datetime import datetime
     try:
         # Prepare Firestore document
         doc_data = {
@@ -564,7 +565,7 @@ async def upload_violation_to_firebase(violation: Dict, evidence_b64: str = "") 
                 "actionType": {"stringValue": violation.get("actionType", "warning")},
                 "address": {"stringValue": violation.get("address", "")},
                 "description": {"stringValue": violation.get("description", "")},
-                "fineAmount": {"integerValue": str(violation.get("fineAmount", 0))},
+                "fineAmount": {"stringValue": str(violation.get("fineAmount", 0))},  # Changed to stringValue for compatibility
                 "imageUrl": {"stringValue": evidence_b64[:500] if evidence_b64 else ""},  # Store first 500 chars
                 "latitude": {"doubleValue": violation.get("latitude", 0)},
                 "longitude": {"doubleValue": violation.get("longitude", 0)},
@@ -578,6 +579,7 @@ async def upload_violation_to_firebase(violation: Dict, evidence_b64: str = "") 
                 "totalSlots": {"integerValue": str(violation.get("totalSlots", 0))},
                 "detectedVehicles": {"integerValue": str(violation.get("detectedVehicles", 0))},
                 "detectionMethod": {"stringValue": "AI_CAMERA"},
+                "timestamp": {"timestampValue": datetime.utcnow().isoformat() + "Z"},
             }
         }
         
