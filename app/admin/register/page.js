@@ -45,10 +45,24 @@ export default function AdminRegister(){
 
     }catch(e){
       console.error(e);
-      alert("Admin registration failed");
+      
+      let errorMessage = "Admin registration failed";
+      
+      if(e.code === "auth/email-already-in-use"){
+        errorMessage = "This email is already registered. Please use a different email or login instead.";
+      } else if(e.code === "auth/weak-password"){
+        errorMessage = "Password should be at least 6 characters long.";
+      } else if(e.code === "auth/invalid-email"){
+        errorMessage = "Invalid email address format.";
+      } else if(e.code === "auth/operation-not-allowed"){
+        errorMessage = "Email/password accounts are not enabled. Please contact the administrator.";
+      } else if(e.message){
+        errorMessage = e.message;
+      }
+      
+      alert(errorMessage);
+      setLoading(false);
     }
-
-    setLoading(false);
   }
 
   return(
