@@ -13,8 +13,13 @@ Pillow>=10.0.0
 # YOLOv8 for accurate vehicle detection
 ultralytics>=8.0.0
 
-# EasyOCR for number plate detection (optional but recommended)
+# OCR for number plate detection
+# EasyOCR - Primary OCR engine (required)
 easyocr>=1.7.0
+
+# PaddleOCR - Optional but MORE ACCURATE for plates
+# Install separately if needed: pip install paddlepaddle paddleocr
+# paddleocr>=2.7.0
 
 # Async & WebSocket support
 websockets>=12.0

@@ -19,6 +19,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -383,6 +384,36 @@ class ParkingAI:
         self.count_history: Dict[str, List[int]] = {}
         self.history_size = 5  # Average over last 5 frames
         
+        # Detection cache for frame skipping (FAST real-time)
+        self._detection_cache: List[dict] = []
+        
+        # Plate cache - remember plates between frames
+        self.plate_cache: Dict[str, str] = {}  # bbox_key -> plate
+        self.plate_cache_time: Dict[str, float] = {}  # bbox_key -> timestamp
+        
+        # Initialize OCR reader for number plate detection
+        self.ocr_reader = None
+        self.paddle_ocr = None
+        
+        # Try PaddleOCR first (more accurate)
+        try:
+            from paddleocr import PaddleOCR
+            print("🔄 Loading PaddleOCR for number plate detection...")
+            self.paddle_ocr = PaddleOCR(use_angle_cls=True, lang='en', show_log=False)
+            print("✅ PaddleOCR ready! (Most accurate)")
+        except Exception as e:
+            print(f"⚠️ PaddleOCR not available: {e}")
+            print("   Install: pip install paddlepaddle paddleocr")
+        
+        # Fallback to EasyOCR
+        try:
+            import easyocr
+            print("🔄 Loading EasyOCR for number plate detection...")
+            self.ocr_reader = easyocr.Reader(['en'], gpu=False, verbose=False)
+            print("✅ EasyOCR ready for number plate detection!")
+        except Exception as e:
+            print(f"⚠️ EasyOCR not available: {e}")
+        
         # Initialize YOLO
         if YOLO_AVAILABLE:
             try:
@@ -416,61 +447,288 @@ class ParkingAI:
             avg = sum(history) / len(history)
             return int(round(avg + 0.2))
         return current_count
+    
+    def _multi_scale_detect(self, frame: np.ndarray) -> List[dict]:
+        """
+        Multi-scale detection for robust vehicle detection at any distance/angle.
+        Used for PARKING mode (background processing only).
+        Runs YOLO at 2 scales for good accuracy without being too slow.
+        """
+        all_detections = []
+        h, w = frame.shape[:2]
         
-    def detect_vehicles(self, frame: np.ndarray) -> List[dict]:
-        """Detect ALL vehicles in frame using YOLOv8 with improved partial vehicle detection"""
-        detections = []
+        # Scale configurations: (imgsz, conf_threshold) - Balanced for accuracy
+        scales = [
+            (640, 0.10),   # Standard detection
+            (960, 0.08),   # Higher res for better accuracy
+        ]
         
-        if self.use_yolo and self.model:
+        for imgsz, conf in scales:
             try:
-                # Lower confidence (0.15) to detect partial vehicles
-                # Larger input size (640) for better accuracy with close-up views
-                results = self.model(frame, conf=0.15, iou=0.4, imgsz=640, verbose=False)
-                
-                h, w = frame.shape[:2]
+                results = self.model(
+                    frame,
+                    conf=conf,
+                    iou=0.3,
+                    imgsz=imgsz,
+                    verbose=False
+                )
                 
                 for result in results:
                     boxes = result.boxes
                     for box in boxes:
                         cls_id = int(box.cls[0])
-                        
-                        # Check if it's a vehicle class
+                        if cls_id in self.VEHICLE_CLASSES:
+                            x1, y1, x2, y2 = map(int, box.xyxy[0])
+                            box_conf = float(box.conf[0])
+                            
+                            all_detections.append({
+                                "bbox": [x1, y1, x2, y2],
+                                "cls_id": cls_id,
+                                "conf": box_conf,
+                                "scale": imgsz
+                            })
+            except:
+                continue
+        
+        return all_detections
+    
+    def _merge_detections(self, detections: List[dict], iou_threshold: float = 0.5) -> List[dict]:
+        """
+        Merge overlapping detections from multi-scale detection.
+        Keeps the highest confidence detection for each vehicle.
+        """
+        if not detections:
+            return []
+        
+        # Sort by confidence (highest first)
+        detections = sorted(detections, key=lambda x: x["conf"], reverse=True)
+        
+        merged = []
+        used = set()
+        
+        for i, det in enumerate(detections):
+            if i in used:
+                continue
+            
+            # Find all overlapping detections
+            overlapping = [det]
+            x1, y1, x2, y2 = det["bbox"]
+            
+            for j, other in enumerate(detections):
+                if j <= i or j in used:
+                    continue
+                
+                ox1, oy1, ox2, oy2 = other["bbox"]
+                
+                # Calculate IoU
+                inter_x1 = max(x1, ox1)
+                inter_y1 = max(y1, oy1)
+                inter_x2 = min(x2, ox2)
+                inter_y2 = min(y2, oy2)
+                
+                if inter_x2 > inter_x1 and inter_y2 > inter_y1:
+                    inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
+                    area1 = (x2 - x1) * (y2 - y1)
+                    area2 = (ox2 - ox1) * (oy2 - oy1)
+                    union_area = area1 + area2 - inter_area
+                    iou = inter_area / union_area if union_area > 0 else 0
+                    
+                    if iou > iou_threshold:
+                        overlapping.append(other)
+                        used.add(j)
+            
+            # Keep the best detection (highest confidence)
+            best = max(overlapping, key=lambda x: x["conf"])
+            merged.append(best)
+            used.add(i)
+        
+        return merged
+    
+    def detect_vehicles_fast(self, frame: np.ndarray) -> List[dict]:
+        """
+        REAL-TIME detection - every frame, no caching delay.
+        Optimized for speed with low threshold to catch all vehicles.
+        """
+        import time
+        current_time = time.time()
+        
+        detections = []
+        
+        if self.use_yolo and self.model:
+            try:
+                h, w = frame.shape[:2]
+                
+                # REAL-TIME YOLO: every frame, low threshold
+                results = self.model(
+                    frame, 
+                    conf=0.03,      # VERY LOW - catch everything
+                    iou=0.25,       # Lower to separate close vehicles
+                    imgsz=480,      # Good balance of speed/accuracy
+                    verbose=False
+                )
+                
+                # Only do OCR every 10 frames for speed
+                do_ocr = (self.frame_count % 10 == 0)
+                
+                for result in results:
+                    boxes = result.boxes
+                    for box in boxes:
+                        cls_id = int(box.cls[0])
                         if cls_id in self.VEHICLE_CLASSES:
                             x1, y1, x2, y2 = map(int, box.xyxy[0])
                             conf = float(box.conf[0])
-                            vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
                             
-                            # Skip persons for parking count
+                            vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
                             if vehicle_type == "person":
                                 continue
                             
-                            # Check if box is at frame edges (partial vehicle)
+                            area = (x2 - x1) * (y2 - y1)
                             is_partial = (x1 <= 5 or y1 <= 5 or x2 >= w - 5 or y2 >= h - 5)
                             
-                            # Boost confidence for edge detections (partial vehicles)
-                            if is_partial and conf >= 0.12:
-                                conf = min(conf + 0.1, 0.95)
+                            # Create cache key based on approximate position
+                            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+                            cache_key = f"{cx//50}_{cy//50}"  # Grid-based key
                             
-                            # Calculate area to help identify vehicle size
-                            area = (x2 - x1) * (y2 - y1)
-                            frame_area = w * h
-                            area_ratio = area / frame_area
+                            # Check plate cache first
+                            plate_text = ""
+                            if cache_key in self.plate_cache:
+                                cache_age = current_time - self.plate_cache_time.get(cache_key, 0)
+                                if cache_age < 5.0:  # Cache valid for 5 seconds
+                                    plate_text = self.plate_cache[cache_key]
                             
-                            # Filter out very small detections (noise) but keep medium ones
-                            if area_ratio < 0.005:  # Less than 0.5% of frame
-                                continue
+                            # Do OCR if no cached plate and it's OCR frame
+                            if not plate_text and do_ocr:
+                                plate_text = self._quick_plate_detect(frame, x1, y1, x2, y2)
+                                if plate_text:
+                                    self.plate_cache[cache_key] = plate_text
+                                    self.plate_cache_time[cache_key] = current_time
                             
                             detections.append({
                                 "bbox": [x1, y1, x2, y2],
                                 "type": vehicle_type,
                                 "confidence": round(conf * 100, 1),
-                                "color": "#00FF00",  # ✅ All vehicles = GREEN BOX
+                                "color": "#00FF00",
                                 "emoji": emoji,
-                                "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                                "center": (cx, cy),
                                 "area": area,
                                 "slot_size": self.SLOT_SIZES.get(vehicle_type, 1),
-                                "is_partial": is_partial
+                                "is_partial": is_partial,
+                                "plate": plate_text
                             })
+                
+                # Cache detections for next 2 frames
+                self._detection_cache = detections
+                self.frame_count += 1
+                
+                # Clean old plate cache entries every 100 frames
+                if self.frame_count % 100 == 0:
+                    old_keys = [k for k, t in self.plate_cache_time.items() if current_time - t > 10]
+                    for k in old_keys:
+                        self.plate_cache.pop(k, None)
+                        self.plate_cache_time.pop(k, None)
+                            
+            except Exception as e:
+                print(f"Fast detection error: {e}")
+        
+        return detections
+    
+    def _quick_plate_detect(self, frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> str:
+        """Quick plate detection - simplified for speed"""
+        try:
+            # Focus on bottom half of vehicle (where plate usually is)
+            vh = y2 - y1
+            plate_y1 = y1 + int(vh * 0.5)
+            vehicle_roi = frame[plate_y1:y2, x1:x2]
+            
+            if vehicle_roi.size == 0:
+                return ""
+            
+            # Single OCR pass
+            if self.ocr_reader is not None:
+                gray = cv2.cvtColor(vehicle_roi, cv2.COLOR_BGR2GRAY)
+                results = self.ocr_reader.readtext(
+                    gray, 
+                    detail=1,
+                    paragraph=False,
+                    allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+                )
+                
+                for (bbox, text, conf) in results:
+                    cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                    if len(cleaned) >= 6 and conf > 0.3:
+                        corrected = self._correct_ocr_result(cleaned)
+                        is_valid, _ = self._validate_indian_plate(corrected)
+                        if is_valid:
+                            return corrected
+            return ""
+        except:
+            return ""
+        
+    def detect_vehicles(self, frame: np.ndarray) -> List[dict]:
+        """
+        ROBUST vehicle detection for PARKING MODE (background processing).
+        Uses multi-scale detection for accuracy (runs every 5 seconds, not real-time).
+        """
+        detections = []
+        
+        if self.use_yolo and self.model:
+            try:
+                h, w = frame.shape[:2]
+                
+                # Multi-scale detection for maximum coverage (ok since background)
+                raw_detections = self._multi_scale_detect(frame)
+                
+                # Merge overlapping detections
+                merged = self._merge_detections(raw_detections, iou_threshold=0.4)
+                
+                # Process merged detections
+                for det in merged:
+                    cls_id = det["cls_id"]
+                    x1, y1, x2, y2 = det["bbox"]
+                    conf = det["conf"]
+                    
+                    vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
+                    
+                    # Skip persons
+                    if vehicle_type == "person":
+                        continue
+                    
+                    # Check if partial vehicle (at frame edges)
+                    is_partial = (x1 <= 5 or y1 <= 5 or x2 >= w - 5 or y2 >= h - 5)
+                    
+                    # Boost confidence for edge detections
+                    if is_partial and conf >= 0.05:
+                        conf = min(conf + 0.2, 0.95)
+                    
+                    # Calculate area
+                    area = (x2 - x1) * (y2 - y1)
+                    frame_area = w * h
+                    area_ratio = area / frame_area
+                    
+                    # Filter very small noise (but keep small vehicles)
+                    if area_ratio < 0.001:  # Less than 0.1% of frame
+                        continue
+                    
+                    # Detect number plate (full OCR for parking mode)
+                    plate_text = self._detect_plate_for_vehicle(frame, x1, y1, x2, y2)
+                    
+                    detections.append({
+                        "bbox": [x1, y1, x2, y2],
+                        "type": vehicle_type,
+                        "confidence": round(conf * 100, 1),
+                        "color": "#00FF00",
+                        "emoji": emoji,
+                        "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+                        "area": area,
+                        "slot_size": self.SLOT_SIZES.get(vehicle_type, 1),
+                        "is_partial": is_partial,
+                        "plate": plate_text
+                    })
+                
+                # If YOLO found nothing, use fallback
+                if not detections:
+                    detections = self._fallback_detection(frame)
+                    
             except Exception as e:
                 print(f"YOLO error: {e}")
                 detections = self._fallback_detection(frame)
@@ -480,49 +738,509 @@ class ParkingAI:
         self.frame_count += 1
         return detections
     
+    def _detect_plate_region(self, vehicle_roi: np.ndarray) -> List[np.ndarray]:
+        """
+        Detect number plate region within vehicle using edge detection and contour analysis.
+        Returns list of potential plate regions for OCR.
+        """
+        plate_regions = []
+        
+        try:
+            gray = cv2.cvtColor(vehicle_roi, cv2.COLOR_BGR2GRAY)
+            h, w = gray.shape
+            
+            # Method 1: Edge detection + Contour finding
+            # Apply bilateral filter to reduce noise while keeping edges
+            blur = cv2.bilateralFilter(gray, 11, 17, 17)
+            
+            # Canny edge detection
+            edges = cv2.Canny(blur, 30, 200)
+            
+            # Find contours
+            contours, _ = cv2.findContours(edges.copy(), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+            contours = sorted(contours, key=cv2.contourArea, reverse=True)[:15]
+            
+            for contour in contours:
+                # Approximate the contour
+                peri = cv2.arcLength(contour, True)
+                approx = cv2.approxPolyDP(contour, 0.018 * peri, True)
+                
+                # If contour has 4 points, it might be a plate
+                if len(approx) >= 4 and len(approx) <= 6:
+                    x, y, cw, ch = cv2.boundingRect(approx)
+                    aspect_ratio = cw / max(ch, 1)
+                    
+                    # Indian plates have aspect ratio roughly 2:1 to 5:1
+                    if 1.5 < aspect_ratio < 6 and cw > 30 and ch > 10:
+                        # Extract plate region with padding
+                        pad = 5
+                        px1 = max(0, x - pad)
+                        py1 = max(0, y - pad)
+                        px2 = min(w, x + cw + pad)
+                        py2 = min(h, y + ch + pad)
+                        
+                        plate_roi = vehicle_roi[py1:py2, px1:px2]
+                        if plate_roi.size > 0:
+                            plate_regions.append(plate_roi)
+            
+            # Method 2: Also try morphological operations to find rectangular regions
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 3))
+            morph = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+            
+            contours2, _ = cv2.findContours(morph, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            for contour in contours2:
+                x, y, cw, ch = cv2.boundingRect(contour)
+                aspect_ratio = cw / max(ch, 1)
+                
+                if 2 < aspect_ratio < 6 and cw > 40 and ch > 12:
+                    pad = 3
+                    px1 = max(0, x - pad)
+                    py1 = max(0, y - pad)
+                    px2 = min(w, x + cw + pad)
+                    py2 = min(h, y + ch + pad)
+                    
+                    plate_roi = vehicle_roi[py1:py2, px1:px2]
+                    if plate_roi.size > 0:
+                        plate_regions.append(plate_roi)
+            
+            # If no plate found, return the whole vehicle ROI
+            if not plate_regions:
+                plate_regions.append(vehicle_roi)
+            
+        except Exception as e:
+            plate_regions.append(vehicle_roi)
+        
+        return plate_regions[:5]  # Return max 5 candidates
+    
+    def _preprocess_plate_image(self, plate_img: np.ndarray) -> List[np.ndarray]:
+        """
+        Apply multiple preprocessing techniques for different lighting conditions.
+        Returns list of preprocessed images to try OCR on.
+        """
+        preprocessed = []
+        
+        try:
+            # Ensure minimum size
+            h, w = plate_img.shape[:2]
+            if w < 100 or h < 30:
+                scale = max(100 / max(w, 1), 30 / max(h, 1))
+                plate_img = cv2.resize(plate_img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            
+            # Convert to grayscale if color
+            if len(plate_img.shape) == 3:
+                gray = cv2.cvtColor(plate_img, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = plate_img.copy()
+            
+            # 1. Basic grayscale with CLAHE
+            clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+            img1 = clahe.apply(gray)
+            preprocessed.append(img1)
+            
+            # 2. Bilateral filter + CLAHE (reduces noise)
+            blur = cv2.bilateralFilter(gray, 11, 17, 17)
+            img2 = clahe.apply(blur)
+            preprocessed.append(img2)
+            
+            # 3. Adaptive threshold (good for varying lighting)
+            img3 = cv2.adaptiveThreshold(img1, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+            preprocessed.append(img3)
+            
+            # 4. Otsu's threshold
+            _, img4 = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            preprocessed.append(img4)
+            
+            # 5. Inverted threshold (for dark plates)
+            img5 = cv2.bitwise_not(img4)
+            preprocessed.append(img5)
+            
+            # 6. Sharpen the image
+            kernel = np.array([[-1, -1, -1], [-1, 9, -1], [-1, -1, -1]])
+            img6 = cv2.filter2D(img1, -1, kernel)
+            preprocessed.append(img6)
+            
+            # 7. Morphological operations to connect characters
+            kernel2 = np.ones((2, 2), np.uint8)
+            img7 = cv2.morphologyEx(img3, cv2.MORPH_CLOSE, kernel2)
+            preprocessed.append(img7)
+            
+        except Exception as e:
+            if len(plate_img.shape) == 3:
+                preprocessed.append(cv2.cvtColor(plate_img, cv2.COLOR_BGR2GRAY))
+            else:
+                preprocessed.append(plate_img)
+        
+        return preprocessed
+    
+    def _correct_ocr_result(self, text: str) -> str:
+        """
+        Apply character correction for common OCR mistakes in Indian plates.
+        Indian format: XX 00 XX 0000 (State + District + Series + Number)
+        """
+        if not text:
+            return ""
+        
+        # Common OCR mistakes
+        corrections = {
+            'O': '0', 'Q': '0', 'D': '0',  # O often misread as 0
+            'I': '1', 'L': '1', '|': '1',  # I, L often misread as 1
+            'Z': '2',                       # Z misread as 2
+            'B': '8',                       # B misread as 8  
+            'S': '5',                       # S misread as 5
+            'G': '6',                       # G misread as 6
+        }
+        
+        # Clean the text first
+        cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+        
+        if len(cleaned) < 6:
+            return ""
+        
+        # Try to identify the format and correct accordingly
+        # Indian plates: First 2 are state code (letters), next 2 are district (digits)
+        # then series (1-3 letters), then number (1-4 digits)
+        
+        result = list(cleaned)
+        
+        # First 2 characters should be letters (state code)
+        for i in range(min(2, len(result))):
+            if result[i].isdigit():
+                # Convert digit to letter if needed
+                digit_to_letter = {'0': 'O', '1': 'I', '8': 'B', '5': 'S', '6': 'G', '2': 'Z'}
+                if result[i] in digit_to_letter:
+                    result[i] = digit_to_letter[result[i]]
+        
+        # Characters 3-4 should be digits (district code)
+        for i in range(2, min(4, len(result))):
+            if result[i].isalpha():
+                if result[i] in corrections:
+                    result[i] = corrections[result[i]]
+        
+        # Last 4 characters should be digits (registration number)
+        if len(result) >= 6:
+            for i in range(len(result) - 4, len(result)):
+                if i >= 0 and result[i].isalpha():
+                    if result[i] in corrections:
+                        result[i] = corrections[result[i]]
+        
+        return ''.join(result)
+    
+    def _validate_indian_plate(self, text: str) -> tuple:
+        """
+        Validate if text matches Indian number plate format.
+        Returns (is_valid, confidence_boost)
+        """
+        if not text or len(text) < 6:
+            return False, 0
+        
+        # Indian plate format: XX 00 XX 0000
+        # State codes: MH, DL, KA, TN, UP, RJ, GJ, MP, etc.
+        valid_states = ['MH', 'DL', 'KA', 'TN', 'UP', 'RJ', 'GJ', 'MP', 'AP', 'TS', 
+                       'WB', 'BR', 'OR', 'PB', 'HR', 'UK', 'CG', 'JH', 'AS', 'KL',
+                       'HP', 'JK', 'GA', 'CH', 'DD', 'DN', 'PY', 'AN', 'LD', 'SK',
+                       'ML', 'MN', 'MZ', 'NL', 'TR', 'AR']
+        
+        # Full pattern: 2 letters + 2 digits + 1-3 letters + 1-4 digits
+        full_pattern = r'^[A-Z]{2}\d{2}[A-Z]{1,3}\d{1,4}$'
+        
+        if re.match(full_pattern, text):
+            state = text[:2]
+            if state in valid_states:
+                return True, 0.3  # High confidence boost for valid state
+            return True, 0.1  # Valid format but unknown state
+        
+        # Partial pattern: at least state + district
+        partial_pattern = r'^[A-Z]{2}\d{2}'
+        if re.match(partial_pattern, text):
+            return True, 0.05
+        
+        return False, 0
+    
+    def _detect_plate_for_vehicle(self, frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> str:
+        """
+        Advanced number plate detection with multiple techniques for 100% accuracy.
+        
+        Process:
+        1. Detect plate region within vehicle
+        2. Apply multiple preprocessing techniques
+        3. Run OCR with PaddleOCR (if available) or EasyOCR
+        4. Validate and correct results
+        5. Return best match
+        """
+        try:
+            if self.ocr_reader is None and self.paddle_ocr is None:
+                return ""
+            
+            h, w = frame.shape[:2]
+            
+            # Expand vehicle region for better plate visibility
+            pad_x = int((x2 - x1) * 0.15)
+            pad_y = int((y2 - y1) * 0.15)
+            
+            vx1 = max(0, x1 - pad_x)
+            vy1 = max(0, y1 - pad_y)
+            vx2 = min(w, x2 + pad_x)
+            vy2 = min(h, y2 + pad_y)
+            
+            vehicle_roi = frame[vy1:vy2, vx1:vx2]
+            
+            if vehicle_roi.size == 0:
+                return ""
+            
+            # Step 1: Detect plate regions within vehicle
+            plate_regions = self._detect_plate_region(vehicle_roi)
+            
+            all_candidates = []
+            
+            # Step 2: Process each plate region
+            for plate_roi in plate_regions:
+                # Step 3: Apply multiple preprocessing techniques
+                preprocessed_images = self._preprocess_plate_image(plate_roi)
+                
+                # Step 4: Run OCR on each preprocessed image
+                for img in preprocessed_images:
+                    # Try PaddleOCR first (more accurate)
+                    if self.paddle_ocr is not None:
+                        try:
+                            results = self.paddle_ocr.ocr(img, cls=True)
+                            if results and results[0]:
+                                for line in results[0]:
+                                    if line and len(line) >= 2:
+                                        text = line[1][0] if isinstance(line[1], tuple) else str(line[1])
+                                        conf = line[1][1] if isinstance(line[1], tuple) and len(line[1]) > 1 else 0.5
+                                        
+                                        cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                                        corrected = self._correct_ocr_result(cleaned)
+                                        
+                                        if corrected and len(corrected) >= 6:
+                                            is_valid, boost = self._validate_indian_plate(corrected)
+                                            if is_valid:
+                                                final_conf = min(conf + boost + 0.1, 1.0)  # Extra boost for PaddleOCR
+                                                all_candidates.append((corrected, final_conf))
+                        except:
+                            pass
+                    
+                    # Also run EasyOCR
+                    if self.ocr_reader is not None:
+                        try:
+                            results = self.ocr_reader.readtext(
+                                img, 
+                                detail=1, 
+                                paragraph=False,
+                                allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+                            )
+                            
+                            for (bbox, text, conf) in results:
+                                cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                                corrected = self._correct_ocr_result(cleaned)
+                                
+                                if corrected and len(corrected) >= 6:
+                                    is_valid, boost = self._validate_indian_plate(corrected)
+                                    if is_valid:
+                                        final_conf = min(conf + boost, 1.0)
+                                        all_candidates.append((corrected, final_conf))
+                        except:
+                            continue
+            
+            # Also try on the full vehicle ROI with enhanced preprocessing
+            full_preprocessed = self._preprocess_plate_image(vehicle_roi)
+            for img in full_preprocessed[:3]:  # Only first 3 for full ROI
+                # PaddleOCR on full ROI
+                if self.paddle_ocr is not None:
+                    try:
+                        results = self.paddle_ocr.ocr(img, cls=True)
+                        if results and results[0]:
+                            for line in results[0]:
+                                if line and len(line) >= 2:
+                                    text = line[1][0] if isinstance(line[1], tuple) else str(line[1])
+                                    conf = line[1][1] if isinstance(line[1], tuple) and len(line[1]) > 1 else 0.5
+                                    
+                                    cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                                    corrected = self._correct_ocr_result(cleaned)
+                                    
+                                    if corrected and len(corrected) >= 6:
+                                        is_valid, boost = self._validate_indian_plate(corrected)
+                                        if is_valid:
+                                            final_conf = min(conf + boost + 0.1, 1.0)
+                                            all_candidates.append((corrected, final_conf))
+                    except:
+                        pass
+                
+                # EasyOCR on full ROI
+                if self.ocr_reader is not None:
+                    try:
+                        results = self.ocr_reader.readtext(
+                            img, 
+                            detail=1, 
+                            paragraph=False,
+                            allowlist='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+                        )
+                        
+                        for (bbox, text, conf) in results:
+                            cleaned = re.sub(r'[^A-Z0-9]', '', text.upper())
+                            corrected = self._correct_ocr_result(cleaned)
+                            
+                            if corrected and len(corrected) >= 6:
+                                is_valid, boost = self._validate_indian_plate(corrected)
+                                if is_valid:
+                                    final_conf = min(conf + boost, 1.0)
+                                    all_candidates.append((corrected, final_conf))
+                    except:
+                        continue
+            
+            # Step 5: Select best candidate
+            if all_candidates:
+                # Sort by confidence and pick the best valid plate
+                all_candidates.sort(key=lambda x: x[1], reverse=True)
+                
+                # Prefer full format plates (10 chars like MH13SA2005)
+                for plate, conf in all_candidates:
+                    if len(plate) >= 9 and re.match(r'^[A-Z]{2}\d{2}[A-Z]{1,3}\d{4}$', plate):
+                        return plate
+                
+                # Return highest confidence plate
+                return all_candidates[0][0]
+            
+            return ""
+            
+        except Exception as e:
+            print(f"⚠️ Plate detection error: {e}")
+            return ""
+    
     def _fallback_detection(self, frame: np.ndarray) -> List[dict]:
-        """Fallback detection using background subtraction"""
+        """
+        Robust fallback detection using multiple OpenCV techniques.
+        Used when YOLO fails or as supplementary detection.
+        """
         detections = []
+        h, w = frame.shape[:2]
         
-        # Apply background subtraction
+        # Method 1: Background subtraction (for moving vehicles)
         fg_mask = self.bg_subtractor.apply(frame)
-        
-        # Threshold and clean up
-        _, thresh = cv2.threshold(fg_mask, 200, 255, cv2.THRESH_BINARY)
+        _, thresh1 = cv2.threshold(fg_mask, 200, 255, cv2.THRESH_BINARY)
         kernel = np.ones((5, 5), np.uint8)
-        thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
-        thresh = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+        thresh1 = cv2.morphologyEx(thresh1, cv2.MORPH_CLOSE, kernel)
+        thresh1 = cv2.morphologyEx(thresh1, cv2.MORPH_OPEN, kernel)
+        
+        # Method 2: Color-based detection (for stationary vehicles)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        
+        # Detect dark objects (most cars are dark colored)
+        dark_mask = cv2.inRange(hsv, (0, 0, 0), (180, 255, 80))
+        
+        # Detect colorful objects (red, blue, green cars)
+        color_ranges = [
+            ((0, 100, 100), (10, 255, 255)),    # Red
+            ((170, 100, 100), (180, 255, 255)), # Red (wrap)
+            ((100, 100, 100), (130, 255, 255)), # Blue
+            ((35, 100, 100), (85, 255, 255)),   # Green
+        ]
+        color_mask = np.zeros_like(dark_mask)
+        for lower, upper in color_ranges:
+            mask = cv2.inRange(hsv, lower, upper)
+            color_mask = cv2.bitwise_or(color_mask, mask)
+        
+        # Combine masks
+        combined = cv2.bitwise_or(thresh1, dark_mask)
+        combined = cv2.bitwise_or(combined, color_mask)
+        
+        # Clean up
+        kernel_large = np.ones((7, 7), np.uint8)
+        combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, kernel_large)
+        combined = cv2.morphologyEx(combined, cv2.MORPH_OPEN, kernel)
+        
+        # Method 3: Edge-based detection
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 50, 150)
+        edges_dilated = cv2.dilate(edges, kernel, iterations=2)
+        
+        # Combine with edges
+        final_mask = cv2.bitwise_or(combined, edges_dilated)
+        final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_CLOSE, kernel_large)
         
         # Find contours
-        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(final_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
         for contour in contours:
             area = cv2.contourArea(contour)
-            if area > 3000:  # Minimum area for vehicle
-                x, y, w, h = cv2.boundingRect(contour)
+            if area > 2000:  # Minimum area for vehicle
+                x, y, cw, ch = cv2.boundingRect(contour)
                 
-                # Classify by size
-                if area > 20000:
-                    v_type, color, emoji = "truck", "#00FF00", "🚛"
-                elif area > 10000:
-                    v_type, color, emoji = "car", "#00FF00", "🚗"
-                else:
-                    v_type, color, emoji = "motorcycle", "#00FF00", "🏍️"
-                
-                detections.append({
-                    "bbox": [x, y, x + w, y + h],
-                    "type": v_type,
-                    "confidence": 70.0,
-                    "color": "#00FF00",  # ✅ All vehicles = GREEN BOX
-                    "emoji": emoji,
-                    "center": (x + w // 2, y + h // 2)
-                })
+                # Filter by aspect ratio (vehicles are usually wider than tall)
+                aspect = cw / max(ch, 1)
+                if 0.3 < aspect < 4:  # Reasonable vehicle aspect ratio
+                    # Classify by size
+                    if area > 25000:
+                        v_type, color, emoji = "truck", "#00FF00", "🚛"
+                    elif area > 8000:
+                        v_type, color, emoji = "car", "#00FF00", "🚗"
+                    else:
+                        v_type, color, emoji = "motorcycle", "#00FF00", "🏍️"
+                    
+                    # Detect plate
+                    plate_text = self._detect_plate_for_vehicle(frame, x, y, x + cw, y + ch)
+                    
+                    detections.append({
+                        "bbox": [x, y, x + cw, y + ch],
+                        "type": v_type,
+                        "confidence": 65.0,
+                        "color": "#00FF00",
+                        "emoji": emoji,
+                        "center": (x + cw // 2, y + ch // 2),
+                        "area": area,
+                        "slot_size": self.SLOT_SIZES.get(v_type, 1),
+                        "is_partial": False,
+                        "plate": plate_text
+                    })
+        
+        # Remove duplicates based on IoU
+        if len(detections) > 1:
+            detections = self._remove_duplicate_detections(detections)
         
         return detections
     
+    def _remove_duplicate_detections(self, detections: List[dict], iou_threshold: float = 0.5) -> List[dict]:
+        """Remove duplicate detections based on IoU."""
+        if not detections:
+            return []
+        
+        # Sort by confidence
+        detections = sorted(detections, key=lambda x: x.get("confidence", 0), reverse=True)
+        
+        keep = []
+        for det in detections:
+            is_duplicate = False
+            x1, y1, x2, y2 = det["bbox"]
+            
+            for kept in keep:
+                kx1, ky1, kx2, ky2 = kept["bbox"]
+                
+                # Calculate IoU
+                inter_x1 = max(x1, kx1)
+                inter_y1 = max(y1, ky1)
+                inter_x2 = min(x2, kx2)
+                inter_y2 = min(y2, ky2)
+                
+                if inter_x2 > inter_x1 and inter_y2 > inter_y1:
+                    inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
+                    area1 = (x2 - x1) * (y2 - y1)
+                    area2 = (kx2 - kx1) * (ky2 - ky1)
+                    union_area = area1 + area2 - inter_area
+                    iou = inter_area / union_area if union_area > 0 else 0
+                    
+                    if iou > iou_threshold:
+                        is_duplicate = True
+                        break
+            
+            if not is_duplicate:
+                keep.append(det)
+        
+        return keep
+    
     def draw_professional_overlay(self, frame: np.ndarray, detections: List[dict], 
                                    parking_info: dict) -> np.ndarray:
-        """Draw next-level professional HUD overlay"""
+        """Draw next-level professional HUD overlay with number plate display"""
         h, w = frame.shape[:2]
         overlay = frame.copy()
         
@@ -536,14 +1254,30 @@ class ParkingAI:
             # Inner box
             cv2.rectangle(overlay, (x1, y1), (x2, y2), (255, 255, 255), 2)
             
-            # Label with background
-            label = f"{det['emoji']} {det['type'].upper()} {det['confidence']}%"
+            # Get plate text if available
+            plate_text = det.get("plate", "")
+            if plate_text:
+                display_plate = plate_text
+            else:
+                display_plate = "????"
+            
+            # Label with plate number and vehicle type
+            label = f"{display_plate} {det['type'].upper()} {det['confidence']}%"
             label_size = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)[0]
             
-            # Label background
-            cv2.rectangle(overlay, (x1, y1 - 25), (x1 + label_size[0] + 10, y1), color, -1)
+            # Label background - use different color if plate detected
+            bg_color = (0, 200, 0) if plate_text else color  # Brighter green if plate found
+            cv2.rectangle(overlay, (x1, y1 - 25), (x1 + label_size[0] + 10, y1), bg_color, -1)
             cv2.putText(overlay, label, (x1 + 5, y1 - 8), 
                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 2)
+            
+            # Draw plate text at bottom of vehicle box if detected
+            if plate_text:
+                plate_label_size = cv2.getTextSize(plate_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0]
+                plate_x = x1 + (x2 - x1 - plate_label_size[0]) // 2
+                cv2.rectangle(overlay, (plate_x - 5, y2), (plate_x + plate_label_size[0] + 5, y2 + 25), (0, 100, 0), -1)
+                cv2.putText(overlay, plate_text, (plate_x, y2 + 18), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
             
             # Draw corner markers
             corner_len = 15
@@ -653,19 +1387,27 @@ class ParkingAI:
         # ==================== VEHICLE BREAKDOWN (Left Panel) ====================
         if detections:
             vehicle_counts = {}
+            detected_plates = []
             for det in detections:
                 v_type = det["type"]
                 vehicle_counts[v_type] = vehicle_counts.get(v_type, 0) + 1
+                # Collect detected plates
+                plate = det.get("plate", "")
+                if plate:
+                    detected_plates.append(plate)
             
+            # Calculate panel height based on content
             panel_x2, panel_y2 = 15, 80
-            panel_h2 = 30 + len(vehicle_counts) * 25
+            base_height = 30 + len(vehicle_counts) * 25
+            plates_height = min(len(detected_plates), 4) * 20 + (20 if detected_plates else 0)  # Max 4 plates shown
+            panel_h2 = base_height + plates_height
             
             # Semi-transparent background
             panel_overlay2 = overlay.copy()
             cv2.rectangle(panel_overlay2, (panel_x2, panel_y2), 
-                         (panel_x2 + 150, panel_y2 + panel_h2), (40, 40, 50), -1)
+                         (panel_x2 + 180, panel_y2 + panel_h2), (40, 40, 50), -1)
             cv2.rectangle(panel_overlay2, (panel_x2, panel_y2), 
-                         (panel_x2 + 150, panel_y2 + panel_h2), (100, 100, 120), 2)
+                         (panel_x2 + 180, panel_y2 + panel_h2), (100, 100, 120), 2)
             overlay = cv2.addWeighted(overlay, 0.3, panel_overlay2, 0.7, 0)
             
             cv2.putText(overlay, "VEHICLES", (panel_x2 + 10, panel_y2 + 20), 
@@ -674,9 +1416,22 @@ class ParkingAI:
             y_offset = panel_y2 + 45
             for v_type, count in vehicle_counts.items():
                 emoji = {"car": "🚗", "motorcycle": "🏍️", "truck": "🚛", "bus": "🚌", "bicycle": "🚲"}.get(v_type, "🚗")
-                cv2.putText(overlay, f"{emoji} {v_type.title()}: {count}", 
+                plate_text = det.get("plate", "????")
+                cv2.putText(overlay, f"{plate_text} {v_type.title()}: {count}", 
                            (panel_x2 + 15, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
                 y_offset += 25
+            
+            # Show detected plates if any
+            if detected_plates:
+                y_offset += 5
+                cv2.line(overlay, (panel_x2 + 10, y_offset - 5), (panel_x2 + 170, y_offset - 5), (100, 100, 120), 1)
+                cv2.putText(overlay, "Plates:", (panel_x2 + 10, y_offset + 10), 
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+                y_offset += 20
+                for plate in detected_plates[:4]:  # Show max 4 plates
+                    cv2.putText(overlay, plate, (panel_x2 + 15, y_offset), 
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+                    y_offset += 18
         
         # ==================== BOTTOM BAR ====================
         bottom_bar = np.zeros((40, w, 3), dtype=np.uint8)
@@ -728,6 +1483,94 @@ connected_traffic_dashboards: Set[WebSocket] = set()
 previous_vehicle_counts: Dict[str, int] = {}  # Track previous vehicle count per parking area
 violation_cooldown: Dict[str, float] = {}  # Cooldown to avoid spam violations
 
+# ==================== BACKGROUND PARKING DETECTION ====================
+# For parking mode: capture image every 5 seconds and process in background
+# This reduces lag by not processing every frame in real-time
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+# Background processing state for parking
+parking_detection_cache: Dict[str, dict] = {}  # Cache of last detection results per camera
+parking_last_process_time: Dict[str, float] = {}  # Last time we processed for each camera
+PARKING_PROCESS_INTERVAL = 5.0  # Process every 5 seconds
+
+# Thread pool for background processing
+background_executor = ThreadPoolExecutor(max_workers=2)
+
+def process_parking_frame_background(frame: np.ndarray, camera_id: str, total_slots: int, parking_name: str) -> dict:
+    """
+    Process a parking frame in background thread.
+    This does the heavy lifting: YOLO detection + OCR for number plates.
+    """
+    try:
+        # Run vehicle detection (this is the slow part)
+        detections = parking_ai.detect_vehicles(frame)
+        
+        # Calculate stats
+        vehicle_counts = {"car": 0, "motorcycle": 0, "truck": 0, "bus": 0, "bicycle": 0}
+        occupied_slots = 0
+        detected_plates = []
+        
+        for det in detections:
+            v_type = det.get("type", "car")
+            if v_type in vehicle_counts:
+                vehicle_counts[v_type] += 1
+            slot_size = det.get("slot_size", 1)
+            occupied_slots += slot_size
+            # Collect plates
+            plate = det.get("plate", "")
+            if plate:
+                detected_plates.append(plate)
+        
+        occupied = int(min(total_slots, round(occupied_slots)))
+        available = max(0, total_slots - occupied)
+        
+        result = {
+            "detections": detections,
+            "vehicle_counts": vehicle_counts,
+            "occupied": occupied,
+            "available": available,
+            "total_slots": total_slots,
+            "vehicle_count": len(detections),
+            "detected_plates": detected_plates,
+            "timestamp": time.time(),
+            "parking_name": parking_name
+        }
+        
+        # Store in cache
+        parking_detection_cache[camera_id] = result
+        print(f"🔄 Background detection complete for {camera_id}: {len(detections)} vehicles, plates: {detected_plates}")
+        
+        return result
+        
+    except Exception as e:
+        print(f"⚠️ Background detection error: {e}")
+        return None
+
+def get_cached_parking_detection(camera_id: str) -> dict:
+    """Get cached detection results for a parking camera"""
+    return parking_detection_cache.get(camera_id, {
+        "detections": [],
+        "vehicle_counts": {"car": 0, "motorcycle": 0, "truck": 0, "bus": 0, "bicycle": 0},
+        "occupied": 0,
+        "available": 0,
+        "total_slots": 0,
+        "vehicle_count": 0,
+        "detected_plates": [],
+        "timestamp": 0,
+        "parking_name": ""
+    })
+
+def should_process_parking_frame(camera_id: str) -> bool:
+    """Check if enough time has passed to process a new frame"""
+    current_time = time.time()
+    last_time = parking_last_process_time.get(camera_id, 0)
+    if current_time - last_time >= PARKING_PROCESS_INTERVAL:
+        parking_last_process_time[camera_id] = current_time
+        return True
+    return False
+
 # Violation Detector
 from parking_ai import ViolationDetector, upload_violation_to_firebase
 violation_detector = ViolationDetector()
@@ -740,10 +1583,12 @@ async def create_illegal_parking_violation(
     parking_name: str, 
     total_slots: int, 
     current_vehicles: int,
-    frame: any = None
+    frame: any = None,
+    detections: list = None
 ):
     """
     Create an illegal parking violation when parking is full and new vehicle enters
+    Now includes number plate detection for violating vehicles
     """
     import time
     global violation_cooldown
@@ -753,6 +1598,16 @@ async def create_illegal_parking_violation(
     last_violation = violation_cooldown.get(parking_id, 0)
     if current_time - last_violation < 30:
         return False  # Still in cooldown
+    
+    # Try to get number plate from the most recent/extra vehicle
+    vehicle_info = f"Unknown-{parking_id[:8]}-{int(current_time)}"
+    if detections and len(detections) > 0:
+        # Get the last detection (most likely the violating vehicle)
+        for det in reversed(detections):
+            plate = det.get("plate", "")
+            if plate:
+                vehicle_info = plate
+                break
     
     # Create violation data
     violation = {
@@ -765,7 +1620,7 @@ async def create_illegal_parking_violation(
         "note": f"Auto-detected by AI. Parking capacity exceeded. {current_vehicles} vehicles detected in {total_slots} slot area.",
         "officerId": "SYSTEM_AI_CAMERA",
         "status": "Active",
-        "vehicleInfo": f"Unknown-{parking_id[:8]}-{int(current_time)}",  # Generate temp vehicle ID
+        "vehicleInfo": vehicle_info,
         "violationType": "illegal_parking",
         "parkingAreaId": parking_id,
         "parkingAreaName": parking_name,
@@ -1949,7 +2804,15 @@ async def list_active_webcams():
 
 
 async def process_webcam_stream(camera_id: str):
-    """Background task to continuously process webcam frames and broadcast updates"""
+    """Background task to continuously process webcam frames and broadcast updates.
+    
+    For PARKING mode: Background processing every 5 seconds (no lag)
+    - Video stream shows smooth feed
+    - AI detection (YOLO + OCR) runs every 5 seconds in background thread
+    - Results are cached and used for overlay
+    
+    For TRAFFIC mode: Real-time processing (original behavior)
+    """
     print(f"🎥 Starting background processing for {camera_id}")
     
     while camera_id in webcam_manager.active_cameras:
@@ -1976,60 +2839,94 @@ async def process_webcam_stream(camera_id: str):
             total_slots = info.get("total_slots", 20)
             target_id = info.get("target_id", "")
             
-            # AI Detection
-            detections = parking_ai.detect_vehicles(frame)
-            
-            # Calculate stats
-            occupied_slots = 0
-            vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
-            
-            for det in detections:
-                v_type = det.get("type", "car")
-                slot_size = det.get("slot_size", 1)
-                occupied_slots += slot_size
-                if v_type in vehicle_counts:
-                    vehicle_counts[v_type] += 1
-            
-            raw_occupied = int(min(total_slots, round(occupied_slots)))
-            
-            # Use smoothed count for stable display (reduces flickering)
-            occupied = parking_ai.get_smoothed_count(camera_id, raw_occupied)
-            occupied = min(occupied, total_slots)  # Ensure doesn't exceed total
-            available = max(0, total_slots - occupied)
-            
-            # === ILLEGAL PARKING DETECTION ===
-            # Check if parking is full and new vehicle entered
+            # === PARKING MODE: BACKGROUND PROCESSING (NO LAG) ===
             if mode == "parking":
+                # Check if we should process a new frame (every 5 seconds)
+                if should_process_parking_frame(camera_id):
+                    # Submit frame for background processing (non-blocking)
+                    frame_copy = frame.copy()
+                    background_executor.submit(
+                        process_parking_frame_background,
+                        frame_copy, camera_id, total_slots, target_name
+                    )
+                    print(f"📸 Background: Captured frame for {camera_id}")
+                
+                # Get cached detection results (from last background processing)
+                cached = get_cached_parking_detection(camera_id)
+                detections = cached.get("detections", [])
+                vehicle_counts = cached.get("vehicle_counts", {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0})
+                occupied = cached.get("occupied", 0)
+                available = cached.get("available", total_slots)
+                
+                # Apply smoothing to reduce flickering
+                occupied = parking_ai.get_smoothed_count(camera_id, occupied)
+                occupied = min(occupied, total_slots)
+                available = max(0, total_slots - occupied)
+                
+                # === ILLEGAL PARKING DETECTION ===
                 current_vehicle_count = len(detections)
                 prev_count = previous_vehicle_counts.get(target_id, 0)
                 
-                # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
                 if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
                     print(f"🚨 ILLEGAL PARKING DETECTED at {target_name}!")
                     print(f"   Available: {available}, Vehicles: {prev_count} → {current_vehicle_count}")
                     
-                    # Create violation asynchronously (don't wait)
                     asyncio.create_task(create_illegal_parking_violation(
                         parking_id=target_id,
                         parking_name=target_name,
                         total_slots=total_slots,
                         current_vehicles=current_vehicle_count,
-                        frame=frame  # Use original frame as evidence
+                        frame=frame,
+                        detections=detections
                     ))
                 
-                # Update previous count
                 previous_vehicle_counts[target_id] = current_vehicle_count
-            
-            # Draw overlay
-            processed_frame = parking_ai.draw_professional_overlay(
-                frame, detections, {
-                    "total_slots": total_slots,
-                    "occupied": occupied,
-                    "available": available,
-                    "vehicle_counts": vehicle_counts,
-                    "name": f"[WEBCAM] {target_name}"
-                }
-            )
+                
+                # Draw overlay using CACHED detections (smooth video, no lag)
+                processed_frame = parking_ai.draw_professional_overlay(
+                    frame, detections, {
+                        "total_slots": total_slots,
+                        "occupied": occupied,
+                        "available": available,
+                        "vehicle_counts": vehicle_counts,
+                        "name": f"[WEBCAM] {target_name}"
+                    }
+                )
+                
+                # Add "Background Processing" indicator
+                cv2.putText(processed_frame, "BG: 5s", (processed_frame.shape[1] - 80, 60),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+                
+            else:
+                # === TRAFFIC MODE: REAL-TIME PROCESSING (FAST) ===
+                detections = parking_ai.detect_vehicles_fast(frame)
+                
+                # Calculate stats
+                occupied_slots = 0
+                vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
+                
+                for det in detections:
+                    v_type = det.get("type", "car")
+                    slot_size = det.get("slot_size", 1)
+                    occupied_slots += slot_size
+                    if v_type in vehicle_counts:
+                        vehicle_counts[v_type] += 1
+                
+                raw_occupied = int(min(total_slots, round(occupied_slots)))
+                occupied = parking_ai.get_smoothed_count(camera_id, raw_occupied)
+                occupied = min(occupied, total_slots)
+                available = max(0, total_slots - occupied)
+                
+                # Draw overlay
+                processed_frame = parking_ai.draw_professional_overlay(
+                    frame, detections, {
+                        "total_slots": total_slots,
+                        "occupied": occupied,
+                        "available": available,
+                        "vehicle_counts": vehicle_counts,
+                        "name": f"[WEBCAM] {target_name}"
+                    }
+                )
             
             # Encode frame with optimized quality
             _, buffer = cv2.imencode('.jpg', processed_frame, [
@@ -2064,11 +2961,12 @@ async def process_webcam_stream(camera_id: str):
                     "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
                     "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
                     "timestamp": datetime.now().isoformat(),
-                    "camera_source": "USB_WEBCAM"
+                    "camera_source": "USB_WEBCAM",
+                    "processing_mode": "background_5s"
                 })
                 
-                # Update Firebase periodically
-                if parking_ai.frame_count % 10 == 0:
+                # Update Firebase periodically (less frequent for background mode)
+                if parking_ai.frame_count % 30 == 0:
                     await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
                 
                 # Update parking data
@@ -2104,7 +3002,7 @@ async def process_webcam_stream(camera_id: str):
         except Exception as e:
             print(f"❌ Webcam processing error for {camera_id}: {e}")
         
-        await asyncio.sleep(0.1)  # ~10 FPS for background task
+        await asyncio.sleep(0.05)  # ~20 FPS for smooth video (detection is cached)
     
     print(f"⏹️ Background processing stopped for {camera_id}")
 
@@ -2206,9 +3104,40 @@ async def stop_webcam(camera_id: str = Query(...)):
     return {"success": success, "camera_id": camera_id}
 
 
+@app.get("/api/parking-processing-config")
+async def get_parking_processing_config():
+    """Get current parking background processing configuration"""
+    return {
+        "processing_interval_seconds": PARKING_PROCESS_INTERVAL,
+        "cached_cameras": list(parking_detection_cache.keys()),
+        "description": "Parking mode captures frame every N seconds for AI processing (YOLO + OCR) in background thread. Video stream remains smooth."
+    }
+
+
+@app.post("/api/parking-processing-config")
+async def set_parking_processing_config(interval: int = Query(5, ge=1, le=30, description="Processing interval in seconds (1-30)")):
+    """Set parking background processing interval (default: 5 seconds)"""
+    global PARKING_PROCESS_INTERVAL
+    PARKING_PROCESS_INTERVAL = float(interval)
+    print(f"⚙️ Parking processing interval set to {interval} seconds")
+    return {
+        "success": True,
+        "processing_interval_seconds": PARKING_PROCESS_INTERVAL,
+        "message": f"Parking AI will now process frames every {interval} seconds"
+    }
+
+
 @app.get("/webcam-stream/{camera_id}")
 async def webcam_mjpeg_stream(camera_id: str):
-    """MJPEG stream from USB webcam with AI detection overlay"""
+    """MJPEG stream from USB webcam with AI detection overlay.
+    
+    For PARKING mode: Uses background processing every 5 seconds to reduce lag.
+    - Displays smooth video stream (no lag)
+    - AI detection runs every 5 seconds in background
+    - Number plates and vehicle counts updated from cached results
+    
+    For TRAFFIC mode: Real-time processing (original behavior)
+    """
     from fastapi.responses import StreamingResponse
     
     async def generate():
@@ -2226,29 +3155,30 @@ async def webcam_mjpeg_stream(camera_id: str):
                 total_slots = info.get("total_slots", 20)
                 target_id = info.get("target_id", "")
                 
-                # AI Detection
-                detections = parking_ai.detect_vehicles(frame)
-                
-                # Calculate stats
-                occupied_slots = 0
-                vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
-                
-                for det in detections:
-                    v_type = det.get("type", "car")
-                    slot_size = det.get("slot_size", 1)
-                    occupied_slots += slot_size
-                    if v_type in vehicle_counts:
-                        vehicle_counts[v_type] += 1
-                
-                occupied = int(min(total_slots, round(occupied_slots)))
-                available = max(0, total_slots - occupied)
-                
-                # === ILLEGAL PARKING DETECTION (MJPEG Stream) ===
+                # === PARKING MODE: BACKGROUND PROCESSING (NO LAG) ===
                 if mode == "parking":
+                    # Check if we should process a new frame (every 5 seconds)
+                    if should_process_parking_frame(camera_id):
+                        # Submit frame for background processing (non-blocking)
+                        frame_copy = frame.copy()
+                        background_executor.submit(
+                            process_parking_frame_background,
+                            frame_copy, camera_id, total_slots, target_name
+                        )
+                        print(f"📸 Captured frame for background processing: {camera_id}")
+                    
+                    # Get cached detection results (from last background processing)
+                    cached = get_cached_parking_detection(camera_id)
+                    detections = cached.get("detections", [])
+                    vehicle_counts = cached.get("vehicle_counts", {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0})
+                    occupied = cached.get("occupied", 0)
+                    available = cached.get("available", total_slots)
+                    detected_plates = cached.get("detected_plates", [])
+                    
+                    # Check for illegal parking using cached results
                     current_vehicle_count = len(detections)
                     prev_count = previous_vehicle_counts.get(target_id, 0)
                     
-                    # If available slots = 0 AND vehicle count increased → ILLEGAL PARKING
                     if available == 0 and current_vehicle_count > prev_count and prev_count > 0:
                         print(f"🚨 ILLEGAL PARKING (MJPEG) at {target_name}!")
                         asyncio.create_task(create_illegal_parking_violation(
@@ -2256,21 +3186,55 @@ async def webcam_mjpeg_stream(camera_id: str):
                             parking_name=target_name,
                             total_slots=total_slots,
                             current_vehicles=current_vehicle_count,
-                            frame=frame
+                            frame=frame,
+                            detections=detections
                         ))
                     
                     previous_vehicle_counts[target_id] = current_vehicle_count
-                
-                # Draw overlay
-                processed_frame = parking_ai.draw_professional_overlay(
-                    frame, detections, {
-                        "total_slots": total_slots,
-                        "occupied": occupied,
-                        "available": available,
-                        "vehicle_counts": vehicle_counts,
-                        "name": f"[WEBCAM] {target_name}"
-                    }
-                )
+                    
+                    # Draw overlay using CACHED detections (smooth, no lag)
+                    processed_frame = parking_ai.draw_professional_overlay(
+                        frame, detections, {
+                            "total_slots": total_slots,
+                            "occupied": occupied,
+                            "available": available,
+                            "vehicle_counts": vehicle_counts,
+                            "name": f"[WEBCAM] {target_name}"
+                        }
+                    )
+                    
+                    # Add "Background Processing" indicator
+                    cv2.putText(processed_frame, "BG-PROCESS: 5s", (processed_frame.shape[1] - 150, 60),
+                               cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
+                    
+                else:
+                    # === TRAFFIC MODE: REAL-TIME PROCESSING (FAST) ===
+                    detections = parking_ai.detect_vehicles_fast(frame)
+                    
+                    # Calculate stats
+                    occupied_slots = 0
+                    vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
+                    
+                    for det in detections:
+                        v_type = det.get("type", "car")
+                        slot_size = det.get("slot_size", 1)
+                        occupied_slots += slot_size
+                        if v_type in vehicle_counts:
+                            vehicle_counts[v_type] += 1
+                    
+                    occupied = int(min(total_slots, round(occupied_slots)))
+                    available = max(0, total_slots - occupied)
+                    
+                    # Draw overlay
+                    processed_frame = parking_ai.draw_professional_overlay(
+                        frame, detections, {
+                            "total_slots": total_slots,
+                            "occupied": occupied,
+                            "available": available,
+                            "vehicle_counts": vehicle_counts,
+                            "name": f"[WEBCAM] {target_name}"
+                        }
+                    )
                 
                 # Encode frame
                 _, buffer = cv2.imencode('.jpg', processed_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
@@ -2303,7 +3267,8 @@ async def webcam_mjpeg_stream(camera_id: str):
                         "processed_frame": f"data:image/jpeg;base64,{processed_b64}",
                         "ai_method": "yolov8" if parking_ai.use_yolo else "opencv",
                         "timestamp": datetime.now().isoformat(),
-                        "camera_source": "USB_WEBCAM"
+                        "camera_source": "USB_WEBCAM",
+                        "processing_mode": "background_5s"
                     })
                 else:
                     # Traffic mode - broadcast to traffic dashboards
@@ -2320,8 +3285,8 @@ async def webcam_mjpeg_stream(camera_id: str):
                         "camera_source": "USB_WEBCAM"
                     })
                 
-                # Update Firebase periodically
-                if mode == "parking" and parking_ai.frame_count % 10 == 0:
+                # Update Firebase periodically (every ~10 frames for parking)
+                if mode == "parking" and parking_ai.frame_count % 30 == 0:  # Less frequent for background mode
                     await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
                 
                 # Mark camera as connected
@@ -2864,7 +3829,8 @@ async def camera_websocket_with_parking(websocket: WebSocket, parking_id: str):
                                 parking_name=parking_name,
                                 total_slots=total_slots,
                                 current_vehicles=current_vehicle_count,
-                                frame=frame
+                                frame=frame,
+                                detections=detections
                             ))
                         
                         # Update previous count
@@ -3040,7 +4006,8 @@ async def camera_websocket(websocket: WebSocket):
                                 parking_name=parking_data.get(camera_id, {}).get("name", camera_id),
                                 total_slots=total_slots,
                                 current_vehicles=current_vehicle_count,
-                                frame=frame
+                                frame=frame,
+                                detections=detections
                             ))
                         
                         previous_vehicle_counts[camera_id] = current_vehicle_count
