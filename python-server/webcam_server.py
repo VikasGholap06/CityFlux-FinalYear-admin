@@ -83,6 +83,9 @@ class ParkingAI:
         self.use_yolo = False
         self.model = None
         self.frame_count = 0
+        # Detection smoothing - keeps last N detections to reduce flickering
+        self.detection_history: Dict[str, List[int]] = {}
+        self.history_size = 5  # Average over last 5 frames
         self._init_yolo()
     
     def _init_yolo(self):
@@ -117,12 +120,33 @@ class ParkingAI:
             return self._yolo_detection(frame)
         return self._fallback_detection(frame)
     
+    def get_smoothed_count(self, camera_id: str, current_count: int) -> int:
+        """Get smoothed vehicle count to reduce flickering"""
+        if camera_id not in self.detection_history:
+            self.detection_history[camera_id] = []
+        
+        history = self.detection_history[camera_id]
+        history.append(current_count)
+        
+        # Keep only last N frames
+        if len(history) > self.history_size:
+            history.pop(0)
+        
+        # Return rounded average (biased towards detecting more vehicles)
+        if history:
+            avg = sum(history) / len(history)
+            # Bias towards ceiling to avoid under-counting parked vehicles
+            return int(round(avg + 0.2))
+        return current_count
+    
     def _yolo_detection(self, frame: np.ndarray) -> List[dict]:
-        """YOLOv8 vehicle detection"""
+        """YOLOv8 vehicle detection with improved partial vehicle detection"""
         detections = []
         
         try:
-            results = self.model(frame, conf=0.2, verbose=False)
+            # Lower confidence threshold (0.15) to detect partial vehicles
+            # Use larger input size (640) for better accuracy with close-up views
+            results = self.model(frame, conf=0.15, iou=0.4, imgsz=640, verbose=False)
             
             for result in results:
                 boxes = result.boxes
@@ -133,7 +157,24 @@ class ParkingAI:
                         x1, y1, x2, y2 = map(int, box.xyxy[0])
                         conf = float(box.conf[0])
                         
+                        # Check if box is at frame edges (partial vehicle)
+                        h, w = frame.shape[:2]
+                        is_partial = (x1 <= 5 or y1 <= 5 or x2 >= w - 5 or y2 >= h - 5)
+                        
+                        # Boost confidence for edge detections (partial vehicles)
+                        if is_partial and conf >= 0.12:
+                            conf = min(conf + 0.1, 0.95)
+                        
                         vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
+                        
+                        # Calculate box area ratio for filtering tiny false positives
+                        box_area = (x2 - x1) * (y2 - y1)
+                        frame_area = w * h
+                        area_ratio = box_area / frame_area
+                        
+                        # Filter out very small detections (noise) but keep medium ones
+                        if area_ratio < 0.005:  # Less than 0.5% of frame
+                            continue
                         
                         detections.append({
                             "type": vehicle_type,
@@ -141,7 +182,8 @@ class ParkingAI:
                             "confidence": round(conf, 2),
                             "color": color,
                             "emoji": emoji,
-                            "slot_size": self.SLOT_SIZES.get(vehicle_type, 1)
+                            "slot_size": self.SLOT_SIZES.get(vehicle_type, 1),
+                            "is_partial": is_partial
                         })
         except Exception as e:
             print(f"YOLO detection error: {e}")
@@ -323,10 +365,17 @@ class WebcamManager:
             print(f"❌ Failed to open camera {device_index}")
             return False
         
-        # Set camera properties for better quality
+        # Set camera properties for better quality and reduced lag
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_FPS, 30)
+        
+        # Reduce buffer size to minimize latency (less lag)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        
+        # Auto-focus and auto-exposure for varying distances
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
         
         self.active_cameras[camera_id] = cap
         self.camera_running[camera_id] = True
@@ -1330,16 +1379,21 @@ async def webcam_dashboard_websocket(websocket: WebSocket):
 # ==================== WEBCAM STREAM PROCESSOR ====================
 
 async def process_webcam_frames():
-    """Background task to process webcam frames"""
+    """Background task to process webcam frames with optimized performance"""
     while True:
         for camera_id, cap in list(webcam_manager.active_cameras.items()):
             if not webcam_manager.camera_running.get(camera_id, False):
                 continue
             
             try:
-                ret, frame = cap.read()
-                
+                # Grab frame (non-blocking read for reduced latency)
+                ret = cap.grab()
                 if not ret:
+                    continue
+                
+                # Retrieve the frame
+                ret, frame = cap.retrieve()
+                if not ret or frame is None:
                     continue
                 
                 info = webcam_manager.camera_info.get(camera_id, {})
@@ -1362,7 +1416,11 @@ async def process_webcam_frames():
                     if v_type in vehicle_counts:
                         vehicle_counts[v_type] += 1
                 
-                occupied = int(min(total_slots, round(occupied_slots)))
+                raw_occupied = int(min(total_slots, round(occupied_slots)))
+                
+                # Use smoothed count for stable display (reduces flickering)
+                occupied = parking_ai.get_smoothed_count(camera_id, raw_occupied)
+                occupied = min(occupied, total_slots)  # Ensure it doesn't exceed total
                 available = max(0, total_slots - occupied)
                 
                 # Draw overlay
@@ -1376,8 +1434,11 @@ async def process_webcam_frames():
                 
                 processed_frame = parking_ai.draw_overlay(frame, detections, overlay_info)
                 
-                # Encode frame
-                _, buffer = cv2.imencode('.jpg', processed_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                # Encode frame with optimized quality (70 for speed, 85 for quality)
+                _, buffer = cv2.imencode('.jpg', processed_frame, [
+                    cv2.IMWRITE_JPEG_QUALITY, 75,
+                    cv2.IMWRITE_JPEG_OPTIMIZE, 1
+                ])
                 frame_bytes = buffer.tobytes()
                 
                 # Store for MJPEG stream
