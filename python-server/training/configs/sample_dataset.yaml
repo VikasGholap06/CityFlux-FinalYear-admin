@@ -1,0 +1,10 @@
+names:
+  0: car
+  1: bike
+  2: truck
+  3: bus
+nc: 4
+path: ../sample_data
+test: simple_augmented/images
+train: simple_augmented/images
+val: simple_augmented/images

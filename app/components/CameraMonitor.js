@@ -29,7 +29,11 @@ import {
 } from "lucide-react";
 
 // Python Server URL - Use HTTPS since server runs with SSL
-const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "https://localhost:8000";
+// Main backend API server (FastAPI) - runs on port 8000
+const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "http://localhost:8000";
+
+// Webcam/ANPR server (webcam_server.py) - runs on port 8001
+const WEBCAM_SERVER_URL = process.env.NEXT_PUBLIC_WEBCAM_SERVER || "http://localhost:8001";
 
 // AI Detection Overlay Component
 function AIDetectionOverlay({ parkingData, cameraConnected = false, isLarge = false }) {
@@ -189,7 +193,8 @@ function LiveVideoFeed({ parkingId, cameraConnected, fallbackSlots = [], realTim
 
   useEffect(() => {
     if (cameraConnected) {
-      setStreamUrl(`${CAMERA_SERVER_URL}/stream/${parkingId}`);
+      // Use WEBCAM_SERVER_URL for MJPEG streams (port 8001)
+      setStreamUrl(`${WEBCAM_SERVER_URL}/stream/${parkingId}`);
       setError(false);
     }
   }, [parkingId, cameraConnected]);
@@ -217,8 +222,8 @@ function RealTimeAIFeed({ camera, realTimeData, isLarge = false }) {
   const [imageError, setImageError] = useState(false);
   const [lastFrame, setLastFrame] = useState(null);
   
-  // Use stream URL for continuous video
-  const streamUrl = `${CAMERA_SERVER_URL}/stream/${camera?.id}`;
+  // Use WEBCAM_SERVER_URL for MJPEG streams (port 8001)
+  const streamUrl = `${WEBCAM_SERVER_URL}/stream/${camera?.id}`;
   
   const hasProcessedFrame = realTimeData?.processedFrame;
   const vehicleCount = realTimeData?.vehicleCount || 0;
@@ -504,21 +509,35 @@ function RealCameraFeed({ streamUrl, camera, parkingData, isLarge = false }) {
   );
 }
 
-// Violation Alert Component
+// Violation Alert Component - handles warning and captured states
 function ViolationAlertBanner({ violation, onClose }) {
   if (!violation) return null;
   
+  const isWarning = violation.isWarning;
+  const isCaptured = violation.isCaptured;
+  
+  // Different styles for warning vs captured
+  const bgColor = isCaptured ? 'bg-red-700' : isWarning ? 'bg-orange-600' : 'bg-red-600';
+  const borderColor = isCaptured ? 'border-red-500' : isWarning ? 'border-orange-400' : 'border-red-400';
+  
   return (
     <div className="fixed top-4 right-4 z-50 animate-pulse">
-      <div className="bg-red-600 text-white p-4 rounded-lg shadow-2xl border-2 border-red-400 max-w-md">
+      <div className={`${bgColor} text-white p-4 rounded-lg shadow-2xl border-2 ${borderColor} max-w-md`}>
         <div className="flex items-start justify-between">
           <div className="flex items-center gap-3">
             <div className="bg-white/20 p-2 rounded-full">
               <AlertTriangle className="w-6 h-6 text-white animate-bounce" />
             </div>
             <div>
-              <h3 className="font-bold text-lg">🚨 PARKING VIOLATION DETECTED!</h3>
+              <h3 className="font-bold text-lg">
+                {isCaptured ? '📸 VIOLATION CAPTURED!' : 
+                 isWarning ? '⚠️ WARNING: Over Capacity!' : 
+                 '🚨 PARKING VIOLATION DETECTED!'}
+              </h3>
               <p className="text-red-100 text-sm mt-1">{violation.parkingName}</p>
+              {violation.message && (
+                <p className="text-yellow-200 text-sm mt-1">{violation.message}</p>
+              )}
             </div>
           </div>
           <button onClick={onClose} className="text-white/80 hover:text-white">
@@ -526,7 +545,7 @@ function ViolationAlertBanner({ violation, onClose }) {
           </button>
         </div>
         
-        <div className="mt-3 bg-red-700/50 rounded-lg p-3">
+        <div className="mt-3 bg-black/20 rounded-lg p-3">
           <div className="grid grid-cols-2 gap-2 text-sm">
             <div>
               <span className="text-red-200">Vehicles Detected:</span>
@@ -537,14 +556,31 @@ function ViolationAlertBanner({ violation, onClose }) {
               <span className="ml-2 font-bold text-2xl">{violation.totalSlots}</span>
             </div>
           </div>
-          <div className="mt-2 pt-2 border-t border-red-500">
+          <div className="mt-2 pt-2 border-t border-white/20">
             <span className="text-red-200">Over Capacity:</span>
             <span className="ml-2 font-bold text-yellow-300 text-xl">+{violation.overCount} vehicles</span>
           </div>
+          
+          {/* Grace period countdown for warnings */}
+          {isWarning && violation.graceRemaining && (
+            <div className="mt-2 pt-2 border-t border-white/20">
+              <span className="text-yellow-200">⏱️ Time Remaining:</span>
+              <span className="ml-2 font-bold text-yellow-300 text-xl">{violation.graceRemaining}s</span>
+            </div>
+          )}
+          
+          {/* Violation count for captured */}
+          {isCaptured && violation.violationNumber && (
+            <div className="mt-2 pt-2 border-t border-white/20">
+              <span className="text-red-200">📸 Violation #:</span>
+              <span className="ml-2 font-bold text-white text-xl">{violation.violationNumber}</span>
+              <span className="ml-2 text-xs text-red-200">(Evidence saved to database)</span>
+            </div>
+          )}
         </div>
         
         <div className="mt-3 flex items-center justify-between text-xs text-red-200">
-          <span>Auto-detected by AI Camera System</span>
+          <span>{isCaptured ? 'Evidence captured & saved' : 'AI Camera System'}</span>
           <span>Fine: ₹{(violation.overCount || 1) * 500}</span>
         </div>
       </div>
@@ -573,16 +609,17 @@ export default function CameraMonitor() {
 
   // Removed static traffic and surveillance cameras - showing only parking cameras
 
-  // Connect to Python server WebSocket for real-time updates
+  // Connect to Webcam server WebSocket for real-time updates (port 8001)
   useEffect(() => {
     const connectWebSocket = () => {
       try {
-        const wsUrl = CAMERA_SERVER_URL.replace('http', 'ws').replace('https', 'wss') + '/ws/dashboard';
-        console.log('🔌 Connecting to WebSocket:', wsUrl);
+        // Use WEBCAM_SERVER_URL for WebSocket (webcam_server.py on port 8001)
+        const wsUrl = WEBCAM_SERVER_URL.replace('http', 'ws').replace('https', 'wss') + '/ws/webcam-dashboard';
+        console.log('🔌 Connecting to Webcam WebSocket:', wsUrl);
         const ws = new WebSocket(wsUrl);
         
         ws.onopen = () => {
-          console.log('✅ Connected to Camera Server WebSocket');
+          console.log('✅ Connected to Webcam Server WebSocket');
           setWsConnected(true);
         };
         
@@ -593,58 +630,90 @@ export default function CameraMonitor() {
             if (data.type === 'init') {
               // Initial parking data from Python server
               console.log('📊 Received initial parking data:', data.parking_lots?.length);
-            } else if (data.type === 'parking_update') {
-              // Real-time update from mobile camera
-              const updateData = data.data || {};
-              console.log('🚗 Parking update:', data.parking_id, 'Vehicles:', updateData.vehicle_count, 'Has Frame:', !!updateData.processed_frame);
+            } else if (data.type === 'parking_update' || data.type === 'detection_update') {
+              // Real-time update from webcam camera
+              const targetId = data.target_id || data.parking_id;
+              console.log('🚗 Parking update:', targetId, 'Vehicles:', data.vehicle_count);
               
               // Check for violations
-              if (updateData.is_violation) {
-                console.log('🚨 VIOLATION DETECTED:', data.parking_id, 'Over:', updateData.over_count);
-                // Show violation alert
+              if (data.is_violation) {
+                console.log('🚨 VIOLATION DETECTED:', targetId, 'Over:', data.over_count);
                 setViolationAlert({
-                  parkingId: data.parking_id,
-                  parkingName: updateData.parking_name || data.parking_id,
-                  vehicleCount: updateData.vehicle_count,
-                  totalSlots: updateData.total_slots,
-                  overCount: updateData.over_count,
-                  timestamp: updateData.timestamp,
-                  violation: updateData.violation
+                  parkingId: targetId,
+                  parkingName: data.target_name || targetId,
+                  vehicleCount: data.vehicle_count,
+                  totalSlots: data.total_slots,
+                  overCount: data.over_count,
+                  timestamp: data.timestamp,
+                  isViolation: true
                 });
               }
               
               // Update camera status with full detection data
               setCameraStatus(prev => ({
                 ...prev,
-                [data.parking_id]: {
+                [targetId]: {
                   cameraConnected: true,
                   lastUpdate: new Date().toISOString(),
-                  vehicleCount: updateData.vehicle_count || 0,
-                  occupied: updateData.occupied || 0,
-                  available: updateData.available || 0,
-                  totalSlots: updateData.total_slots || 0,
-                  occupancyRate: updateData.occupancy_rate || 0,
-                  slots: updateData.slots || [],
-                  detections: updateData.detections || [],
-                  processedFrame: updateData.processed_frame || null, // Keep snake_case from server
-                  ai_method: updateData.ai_method || 'AI',
-                  vehicleCounts: updateData.vehicle_counts || {},
-                  timestamp: updateData.timestamp,
-                  isViolation: updateData.is_violation || false,
-                  overCount: updateData.over_count || 0
+                  vehicleCount: data.vehicle_count || 0,
+                  occupied: data.occupied || 0,
+                  available: data.available || 0,
+                  totalSlots: data.total_slots || 0,
+                  occupancyRate: data.occupancy_rate || 0,
+                  slots: data.slots || [],
+                  detections: data.detections || [],
+                  processedFrame: data.processed_frame || null,
+                  ai_method: data.anpr_active ? 'ANPR' : 'YOLO',
+                  vehicleCounts: data.vehicle_counts || {},
+                  timestamp: data.timestamp,
+                  isViolation: data.is_violation || false,
+                  overCount: data.over_count || 0,
+                  recentPlates: data.recent_plates || []
                 }
               }));
               
               // Also update parking areas with real-time data
               setParkingAreas(prev => prev.map(area => 
-                area.id === data.parking_id 
+                area.id === targetId 
                   ? {
                       ...area,
-                      availableSlots: updateData.available || area.availableSlots,
-                      lastAIUpdate: updateData.timestamp
+                      availableSlots: data.available || area.availableSlots,
+                      lastAIUpdate: data.timestamp
                     }
                   : area
               ));
+            } else if (data.type === 'violation_warning') {
+              // Violation warning - grace period countdown
+              console.log('⚠️ Violation Warning:', data.target_name, 'Grace:', data.grace_remaining);
+              setViolationAlert({
+                parkingId: data.target_id,
+                parkingName: data.target_name,
+                vehicleCount: data.vehicle_count,
+                totalSlots: data.total_slots,
+                overCount: data.over_count,
+                graceRemaining: data.grace_remaining,
+                message: data.message,
+                isWarning: true,
+                timestamp: data.timestamp
+              });
+            } else if (data.type === 'violation_captured') {
+              // Violation was captured!
+              console.log('🚨 VIOLATION CAPTURED:', data.target_name);
+              setViolationAlert({
+                parkingId: data.target_id,
+                parkingName: data.target_name,
+                vehicleCount: data.vehicle_count,
+                totalSlots: data.total_slots,
+                overCount: data.over_count,
+                violationNumber: data.violation_number,
+                message: data.message,
+                isCaptured: true,
+                timestamp: data.timestamp
+              });
+            } else if (data.type === 'violation_cleared') {
+              // Violation cleared
+              console.log('✅ Violation Cleared:', data.target_name);
+              setViolationAlert(null);
             }
           } catch (e) {
             console.error('WS message parse error:', e);
@@ -951,9 +1020,9 @@ export default function CameraMonitor() {
                       className="w-full h-full object-cover"
                     />
                   ) : camera.cameraConnected ? (
-                    /* MJPEG Stream from Python Server */
+                    /* MJPEG Stream from Webcam Server (port 8001) */
                     <img 
-                      src={`${CAMERA_SERVER_URL}/stream/${camera.id}`}
+                      src={`${WEBCAM_SERVER_URL}/stream/${camera.id}`}
                       alt="Live Camera Stream"
                       className="w-full h-full object-cover"
                       onError={(e) => {
@@ -970,7 +1039,7 @@ export default function CameraMonitor() {
                       
                       {/* Connect Mobile Button */}
                       <a 
-                        href={`${CAMERA_SERVER_URL}/camera/connect`}
+                        href={`${WEBCAM_SERVER_URL}/webcam`}
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={(e) => e.stopPropagation()}
@@ -1144,7 +1213,7 @@ export default function CameraMonitor() {
               />
             ) : selectedCamera.cameraConnected ? (
               <img 
-                src={`${CAMERA_SERVER_URL}/stream/${selectedCamera.id}`}
+                src={`${WEBCAM_SERVER_URL}/stream/${selectedCamera.id}`}
                 alt="Live Camera Stream"
                 className="w-full h-full object-contain"
               />
@@ -1158,7 +1227,7 @@ export default function CameraMonitor() {
                 
                 {/* Connect Button */}
                 <a 
-                  href={`${CAMERA_SERVER_URL}/camera/connect`}
+                  href={`${WEBCAM_SERVER_URL}/webcam`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="mt-8 px-6 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 

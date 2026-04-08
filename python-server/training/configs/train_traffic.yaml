@@ -1,0 +1,71 @@
+# YOLOv8 Training Configuration for Traffic Monitoring
+# CityFlux Traffic Scenario - Optimized for Real-time Detection
+
+# Model Configuration  
+model: yolov8n.pt  # Nano model for speed (yolov8n.pt for real-time)
+
+# Dataset Configuration
+data: dataset.yaml  # Path to dataset config
+  
+# Training Hyperparameters
+epochs: 150        # More epochs for traffic complexity
+batch: 32         # Larger batch for traffic diversity
+imgsz: 640        # Standard size for real-time performance
+device: 0         # GPU device (0, 1, 2, etc. or 'cpu')
+
+# Optimization - Aggressive for traffic scenarios
+optimizer: AdamW   # Optimizer (SGD, Adam, AdamW, RMSProp)
+lr0: 0.01         # Initial learning rate
+lrf: 0.001        # Lower final learning rate for stability
+momentum: 0.937   # SGD momentum/Adam beta1
+weight_decay: 0.0005  # Optimizer weight decay
+warmup_epochs: 5.0    # Longer warmup for traffic complexity
+warmup_momentum: 0.8  # Warmup initial momentum
+warmup_bias_lr: 0.1   # Warmup initial bias lr
+
+# Data Augmentation - Enhanced for traffic robustness
+hsv_h: 0.02       # Higher hue variation for different lighting
+hsv_s: 0.8        # Higher saturation for weather conditions
+hsv_v: 0.5        # Higher value variation for day/night
+degrees: 5.0      # Small rotation for camera angle variation
+translate: 0.15   # More translation for vehicle positions
+scale: 0.6        # More scale variation for distance
+shear: 2.0        # Small shear for perspective
+perspective: 0.0001  # Slight perspective for camera angles
+flipud: 0.0       # No vertical flip (vehicles don't flip)
+fliplr: 0.5       # Horizontal flip for direction invariance
+mosaic: 1.0       # Full mosaic for complex scenes
+mixup: 0.1        # Some mixup for occlusion robustness
+copy_paste: 0.1   # Copy-paste for vehicle density variation
+
+# Model Architecture - Traffic optimized
+dropout: 0.1      # Some dropout for generalization
+iou: 0.65        # Slightly lower IoU for crowded scenes
+conf: 0.20       # Lower confidence for better recall
+
+# Loss Function Weights - Balanced for traffic
+box: 7.5         # Standard box loss
+cls: 1.0         # Higher class loss for multi-vehicle scenes
+dfl: 1.5         # Standard distribution focal loss
+
+# Validation
+val: True        # Validate/test during training
+save_period: 20  # Save less frequently for longer training
+save: True       # Save train checkpoints and predict results
+exist_ok: False  # Overwrite existing experiment
+pretrained: True # Use pretrained model
+verbose: True    # Verbose output
+seed: 42         # Different seed for traffic data
+deterministic: True  # Force deterministic algorithms
+
+# Additional Settings - Traffic specific
+single_cls: False    # Multi-class for different vehicle types
+rect: True          # Rectangular training for efficiency
+cos_lr: True        # Cosine LR scheduler for long training
+close_mosaic: 15    # Keep mosaic longer for traffic complexity
+resume: False       # Resume training from last checkpoint
+amp: True          # Automatic Mixed Precision (AMP) training
+fraction: 1.0      # Use full dataset
+profile: False     # No profiling during training
+freeze: None       # Don't freeze layers for traffic complexity
+multi_scale: True  # Multi-scale for various vehicle sizes

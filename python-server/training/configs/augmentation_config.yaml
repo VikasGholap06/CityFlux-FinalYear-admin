@@ -1,0 +1,267 @@
+# CityFlux Advanced Augmentation Configuration
+# Optimized for Indian parking and traffic scenarios
+
+# Output settings
+output_multiplier: 4  # Generate 4x more augmented images for robustness
+image_size: 640       # Standard YOLO input size
+num_workers: 6        # Parallel processing workers
+
+# Quality control
+min_bbox_visibility: 0.3  # Keep bboxes with at least 30% visibility after augmentation
+max_augmentations_per_image: 2  # Apply max 2 augmentation types per image
+
+# Augmentation Pipeline
+augmentations:
+  # === GEOMETRIC TRANSFORMATIONS ===
+  # Optimized for vehicle orientation and camera angles
+  geometric:
+    horizontal_flip:
+      prob: 0.5
+      # Safe for vehicles (direction doesn't matter for counting)
+      
+    vertical_flip:
+      prob: 0.0
+      # Never flip vertically - vehicles don't drive upside down
+      
+    rotation:
+      limit: 15          # Slightly more rotation for camera angle variation
+      prob: 0.4
+      border_mode: constant
+      value: 0
+      # Handles slight camera tilt and mounting angles
+      
+    perspective:
+      scale: 0.08        # Moderate perspective for camera height variation
+      prob: 0.35
+      # Simulates different camera mounting heights
+      
+    affine:
+      scale: 0.15        # Scale variation for vehicle size differences
+      translate_percent: 0.12  # Position variation
+      prob: 0.4
+      mode: constant
+      cval: 0
+      
+    shear:
+      limit: 8           # Slight shear for perspective effects
+      prob: 0.25
+      
+  # === PHOTOMETRIC TRANSFORMATIONS ===
+  # Critical for Indian lighting conditions
+  photometric:
+    brightness_contrast:
+      brightness_limit: 0.25    # Wide range for day/night variation
+      contrast_limit: 0.25      # Handle hazy/clear conditions
+      prob: 0.6
+      # Essential for Indian weather and lighting
+      
+    hue_saturation_value:
+      hue_shift_limit: 15       # Color temperature variation
+      sat_shift_limit: 25       # Saturation for camera differences  
+      val_shift_limit: 20       # Value for lighting conditions
+      prob: 0.5
+      
+    gamma_correction:
+      gamma_limit: [70, 130]    # Exposure compensation
+      prob: 0.35
+      # Handles over/under exposed images
+      
+    clahe:
+      clip_limit: 2.5           # Adaptive histogram equalization
+      tile_grid_size: [4, 4]    # Fine-grained local enhancement
+      prob: 0.3
+      # Improves visibility in poor lighting
+      
+    channel_shuffle:
+      prob: 0.1
+      # Occasional color channel mixing for robustness
+      
+  # === WEATHER CONDITIONS ===
+  # Simulate Indian monsoon and climate conditions
+  weather:
+    random_rain:
+      slant_lower: -10
+      slant_upper: 10
+      drop_length: 15
+      drop_width: 1
+      drop_color: [200, 200, 200]
+      blur_value: 1
+      brightness_coefficient: 0.7
+      rain_type: "drizzle"  # Options: drizzle, heavy, torrential
+      prob: 0.15
+      # Monsoon rain simulation
+      
+    random_fog:
+      fog_coef_lower: 0.3
+      fog_coef_upper: 0.8
+      alpha_coef: 0.08
+      prob: 0.12
+      # Morning fog and pollution haze
+      
+    random_sun_flare:
+      flare_roi: [0, 0, 1, 0.5]  # Upper half of image
+      angle_lower: 0
+      angle_upper: 1
+      num_flare_circles_lower: 6
+      num_flare_circles_upper: 10
+      src_radius: 400
+      src_color: [255, 255, 255]
+      prob: 0.08
+      # Harsh sunlight and headlight glare
+      
+    random_shadow:
+      shadow_roi: [0, 0.5, 1, 1]  # Lower half - ground shadows
+      num_shadows_lower: 1
+      num_shadows_upper: 3
+      shadow_dimension: 5
+      prob: 0.25
+      # Building and tree shadows
+      
+  # === NOISE AND BLUR ===
+  # Camera quality and motion artifacts  
+  noise_blur:
+    gaussian_noise:
+      var_limit: [15, 40]       # Sensor noise range
+      mean: 0
+      per_channel: True
+      prob: 0.25
+      # Low-quality camera simulation
+      
+    iso_noise:
+      color_shift: [0.01, 0.05]
+      intensity: [0.1, 0.5]
+      prob: 0.15
+      # High ISO noise (low light cameras)
+      
+    motion_blur:
+      blur_limit: [3, 7]        # Motion blur from vehicle/camera movement
+      prob: 0.2
+      
+    gaussian_blur:
+      blur_limit: [1, 3]        # Slight defocus
+      prob: 0.15
+      
+    median_blur:
+      blur_limit: [1, 3]        # Noise reduction artifact
+      prob: 0.1
+      
+  # === ADVANCED AUGMENTATIONS ===
+  # Robustness for edge cases
+  advanced:
+    optical_distortion:
+      distort_limit: 0.15       # Lens distortion
+      shift_limit: 0.05
+      prob: 0.2
+      # Wide-angle camera lens effects
+      
+    grid_distortion:
+      num_steps: 5
+      distort_limit: 0.1
+      prob: 0.15
+      # Slight geometric warping
+      
+    elastic_transform:
+      alpha: 0.5
+      sigma: 25
+      alpha_affine: 25
+      prob: 0.1
+      # Non-rigid deformation
+      
+    # Cutout for occlusion robustness
+    coarse_dropout:
+      max_holes: 6              # Simulate partial occlusion
+      max_height: 40            # Max hole size
+      max_width: 40
+      min_holes: 2
+      min_height: 15
+      min_width: 15
+      fill_value: 0
+      prob: 0.2
+      # Partial vehicle occlusion by poles, signs, etc.
+      
+    # Advanced color manipulations
+    color_jitter:
+      brightness: 0.15
+      contrast: 0.15  
+      saturation: 0.15
+      hue: 0.08
+      prob: 0.3
+      
+    # Simulated compression artifacts
+    image_compression:
+      quality_lower: 60         # JPEG compression range
+      quality_upper: 95
+      compression_type: 0       # JPEG
+      prob: 0.2
+      
+# === VEHICLE-SPECIFIC AUGMENTATIONS ===
+# Specialized for vehicle detection
+vehicle_specific:
+  # Simulate different vehicle densities
+  copy_paste:
+    blend: True
+    sigma: 3
+    pct_objects_paste: 0.3      # Paste up to 30% more vehicles
+    prob: 0.1
+    # Increases vehicle density for crowded scenarios
+    
+  # Mixup for better generalization  
+  mixup:
+    alpha: 0.2                  # Conservative mixing
+    prob: 0.05
+    # Blend two images for robustness
+    
+  # Vehicle-aware cutmix
+  cutmix:
+    max_ratio: 0.3              # Max area to cut
+    prob: 0.05
+    # Partial image replacement
+
+# === TEMPORAL AUGMENTATIONS ===  
+# For video-like robustness
+temporal:
+  # Simulate motion between frames
+  shift_scale_rotate:
+    shift_limit: 0.05
+    scale_limit: 0.03
+    rotate_limit: 2
+    prob: 0.3
+    # Small movements between video frames
+    
+# === INDIAN TRAFFIC-SPECIFIC ===
+# Conditions common in Indian scenarios
+indian_scenarios:
+  # High vehicle density
+  density_simulation:
+    enabled: True
+    extra_vehicles_prob: 0.15   # Add more vehicles occasionally
+    
+  # Dust and pollution
+  atmospheric_effects:
+    dust_overlay:
+      prob: 0.1
+      intensity: [0.1, 0.3]
+    air_pollution:
+      prob: 0.08
+      intensity: [0.05, 0.2]
+      
+  # Mixed vehicle types (common in India)  
+  multi_modal_traffic:
+    enabled: True
+    ensure_mixed_classes: True   # Ensure multiple vehicle types per image
+    
+# === QUALITY ASSURANCE ===
+quality_control:
+  # Validation checks
+  min_bbox_area: 0.001          # Minimum bbox area (fraction of image)
+  max_bbox_area: 0.8            # Maximum bbox area  
+  min_aspect_ratio: 0.2         # Minimum bbox aspect ratio
+  max_aspect_ratio: 5.0         # Maximum bbox aspect ratio
+  
+  # Post-augmentation filtering
+  filter_tiny_bboxes: True
+  filter_extreme_ratios: True
+  
+  # Image quality checks
+  min_mean_brightness: 15       # Too dark images
+  max_mean_brightness: 240      # Too bright images

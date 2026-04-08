@@ -1,0 +1,3 @@
+# Validation labels directory
+# Place YOLO format label files here (.txt)
+# Format: class_id center_x center_y width height (normalized 0-1)

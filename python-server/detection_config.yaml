@@ -1,0 +1,184 @@
+# CityFlux Vehicle Detection Configuration
+# Unified configuration for all detection modules
+
+# Model Configuration
+model:
+  path: "yolov8n.pt"              # Path to YOLO model
+  device: 0                       # GPU device (0, 1, 2, etc. or 'cpu')
+  half_precision: true            # Use FP16 for faster inference
+  
+# Detection Thresholds
+detection:
+  # Global settings
+  confidence_threshold: 0.25      # Default confidence threshold
+  iou_threshold: 0.45            # IoU threshold for NMS
+  max_detections: 1000           # Maximum detections per frame
+  input_size: 640                # Model input size
+  
+  # Module-specific overrides
+  modules:
+    parking_ai:
+      confidence_threshold: 0.10   # Very low to detect all vehicles
+      iou_threshold: 0.30         # Lower to avoid merging
+      input_size: 960             # Higher resolution for accuracy
+      augment: true               # Enable test-time augmentation
+      
+    main:
+      confidence_threshold: 0.35   # Moderate threshold
+      iou_threshold: 0.45         # Standard IoU
+      
+    server:
+      confidence_threshold: 0.10   # Multi-scale detection
+      iou_threshold: 0.30         # Lower for complex scenes
+      multi_scale: true           # Enable multi-scale detection
+      scales:
+        - size: 640
+          confidence: 0.10
+        - size: 960  
+          confidence: 0.08
+          
+    webcam_server:
+      confidence_threshold: 0.15   # Balanced for webcam
+      iou_threshold: 0.40         # Standard
+      partial_vehicle_boost: 0.10  # Confidence boost for partial vehicles
+      partial_min_conf: 0.12      # Minimum conf for partial detection
+
+# Vehicle Classes (COCO-based)
+classes:
+  vehicle_ids: [1, 2, 3, 5, 7]   # COCO IDs for vehicles
+  class_mapping:
+    1: "bike"      # bicycle -> bike
+    2: "car"       # car
+    3: "bike"      # motorcycle -> bike  
+    5: "bus"       # bus
+    7: "truck"     # truck
+    
+  # Class display names
+  display_names:
+    car: "Car"
+    bike: "Bike"
+    truck: "Truck"
+    bus: "Bus"
+
+# Counting & Smoothing
+counting:
+  # Smoothing algorithms
+  smoothing:
+    enabled: true
+    method: "median"              # median, average, or exponential
+    window_size: 10               # Number of frames for smoothing
+    
+  # Per-module smoothing settings
+  modules:
+    parking_ai:
+      method: "median"
+      window_size: 10
+      
+    main:
+      method: "average"  
+      window_size: 5
+      
+    server:
+      method: "average"
+      window_size: 5
+      
+    webcam_server:
+      method: "ceiling"            # Special ceiling method
+      window_size: 3
+      bias: 0.2                   # Bias for ceiling calculation
+
+# Performance Optimization  
+performance:
+  # Frame processing
+  skip_frames: 0                  # Process every N frames (0 = no skip)
+  batch_processing: false         # Enable batch processing
+  max_batch_size: 4              # Maximum batch size
+  
+  # Memory management
+  buffer_size: 1                 # Frame buffer size (minimize latency)
+  clear_cache_interval: 100      # Clear cache every N frames
+  
+  # Multi-threading
+  use_threading: true            # Enable multi-threaded processing
+  worker_threads: 2              # Number of worker threads
+
+# Camera Configuration  
+camera:
+  # USB Camera settings
+  usb:
+    resolution:
+      width: 1280
+      height: 720
+    fps: 30
+    buffer_size: 1
+    auto_exposure: true
+    auto_focus: true
+    
+  # Mobile camera settings  
+  mobile:
+    websocket_port: 8765
+    max_connections: 5
+    frame_quality: 85            # JPEG quality (1-100)
+
+# Output & Visualization
+output:
+  # Bounding box drawing
+  draw_boxes: true
+  box_thickness: 2
+  font_scale: 0.6
+  
+  # Colors (BGR format)
+  colors:
+    car: [0, 255, 0]        # Green
+    bike: [255, 0, 0]       # Blue  
+    truck: [0, 0, 255]      # Red
+    bus: [255, 255, 0]      # Cyan
+    
+  # Text overlay
+  show_confidence: true
+  show_class_names: true
+  show_count: true
+  
+  # Statistics overlay
+  stats_position: "top_left"     # top_left, top_right, bottom_left, bottom_right
+  stats_font_size: 0.7
+  stats_background: true
+
+# Firebase Integration
+firebase:
+  enabled: true
+  update_interval: 5.0           # Seconds between updates
+  batch_updates: true            # Batch multiple updates
+  retry_attempts: 3              # Number of retry attempts
+  
+# ANPR Configuration (for integration)
+anpr:
+  vehicle_confidence: 0.25
+  vehicle_iou: 0.45
+  plate_confidence: 0.30
+  ocr_confidence_threshold: 0.40
+  enable_tracking: true
+  track_buffer: 30
+  min_detections_for_plate: 3
+
+# Logging
+logging:
+  level: "INFO"                  # DEBUG, INFO, WARNING, ERROR
+  file_logging: true
+  console_logging: true
+  log_file: "detection.log"
+  max_log_size_mb: 10
+  backup_count: 5
+
+# Development & Debug
+debug:
+  show_processing_time: true
+  save_debug_frames: false
+  debug_output_dir: "debug_frames"
+  verbose_output: false
+  
+# Quality Thresholds
+quality:
+  min_detection_size: 0.005      # Minimum detection size (fraction of frame)
+  max_detection_size: 0.8        # Maximum detection size (fraction of frame)  
+  aspect_ratio_limits: [0.3, 3.0] # Min/max aspect ratio for valid detections

@@ -1,0 +1,74 @@
+# YOLOv8 Fine-tuning Configuration for Vehicle Counting
+# Transfer Learning from COCO to CityFlux Domain
+
+# Model Configuration
+model: yolov8m.pt  # Medium model for accuracy (balance of speed/accuracy)
+
+# Dataset Configuration
+data: dataset.yaml  # Path to dataset config
+  
+# Training Hyperparameters - Fine-tuning optimized
+epochs: 50         # Fewer epochs for fine-tuning
+batch: 16         # Moderate batch size
+imgsz: 640        # Standard input size
+device: 0         # GPU device (0, 1, 2, etc. or 'cpu')
+
+# Optimization - Conservative for fine-tuning
+optimizer: AdamW   # AdamW for stability
+lr0: 0.001        # Lower initial learning rate for fine-tuning
+lrf: 0.0001       # Very low final learning rate
+momentum: 0.937   # Standard momentum
+weight_decay: 0.0001  # Lower weight decay to preserve pretrained features
+warmup_epochs: 2.0    # Short warmup for fine-tuning
+warmup_momentum: 0.8  # Standard warmup momentum
+warmup_bias_lr: 0.01  # Lower warmup bias lr
+
+# Data Augmentation - Minimal for fine-tuning
+hsv_h: 0.01       # Minimal hue variation
+hsv_s: 0.5        # Moderate saturation
+hsv_v: 0.3        # Moderate value variation
+degrees: 0.0      # No rotation to preserve learned features
+translate: 0.05   # Minimal translation
+scale: 0.3        # Minimal scale variation
+shear: 0.0        # No shear
+perspective: 0.0  # No perspective change
+flipud: 0.0       # No vertical flip
+fliplr: 0.3       # Reduced horizontal flip
+mosaic: 0.5       # Reduced mosaic for stability
+mixup: 0.0        # No mixup for fine-tuning
+copy_paste: 0.0   # No copy-paste for fine-tuning
+
+# Model Architecture
+dropout: 0.0      # No dropout to preserve pretrained features
+iou: 0.7         # Standard IoU threshold
+conf: 0.25       # Standard confidence threshold
+
+# Loss Function Weights - Standard
+box: 7.5         # Box loss gain
+cls: 0.5         # Class loss gain  
+dfl: 1.5         # Distribution focal loss gain
+
+# Validation
+val: True        # Validate during training
+save_period: 5   # Save frequently for monitoring
+save: True       # Save checkpoints
+exist_ok: False  # Don't overwrite
+pretrained: True # Essential for fine-tuning
+verbose: True    # Verbose output
+seed: 123        # Consistent seed
+deterministic: True  # Deterministic for reproducibility
+
+# Fine-tuning Specific Settings
+single_cls: False    # Multi-class detection
+rect: False         # Standard rectangular training
+cos_lr: False       # Linear LR schedule for fine-tuning
+close_mosaic: 5     # Disable mosaic early
+resume: False       # Start fresh fine-tuning
+amp: True          # Use AMP for efficiency
+fraction: 1.0      # Use full dataset
+profile: False     # No profiling
+freeze: 10         # Freeze backbone layers (0-10) for fine-tuning
+multi_scale: False # Single scale for stability
+
+# Early Stopping
+patience: 10       # Stop if no improvement for 10 epochs

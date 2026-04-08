@@ -24,7 +24,11 @@ import {
 } from "lucide-react";
 
 // Python Server URL
-const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "https://localhost:8000";
+// Main backend API server (FastAPI) - runs on port 8000
+const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "http://localhost:8000";
+
+// Webcam/ANPR server (webcam_server.py) - runs on port 8001
+const WEBCAM_SERVER_URL = process.env.NEXT_PUBLIC_WEBCAM_SERVER || "http://localhost:8001";
 
 // Simple Map Component using iframe (no external dependencies)
 function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
@@ -416,16 +420,17 @@ export default function TrafficCameraMonitor() {
     return () => clearTimeout(timeout);
   }, []);
 
-  // Connect to Python server WebSocket
+  // Connect to Webcam server WebSocket for traffic updates (port 8001)
   useEffect(() => {
     const connectWebSocket = () => {
       try {
-        const wsUrl = CAMERA_SERVER_URL.replace('http', 'ws').replace('https', 'wss') + '/ws/traffic-dashboard';
+        // Use WEBCAM_SERVER_URL for WebSocket (webcam_server.py on port 8001)
+        const wsUrl = WEBCAM_SERVER_URL.replace('http', 'ws').replace('https', 'wss') + '/ws/webcam-dashboard';
         console.log('🔌 Connecting to Traffic WebSocket:', wsUrl);
         const ws = new WebSocket(wsUrl);
         
         ws.onopen = () => {
-          console.log('✅ Connected to Traffic Camera Server');
+          console.log('✅ Connected to Webcam Traffic Server');
           setWsConnected(true);
         };
         
@@ -673,7 +678,7 @@ export default function TrafficCameraMonitor() {
                       />
                     ) : camera.cameraConnected ? (
                       <img 
-                        src={`${CAMERA_SERVER_URL}/traffic-stream/${camera.id}`}
+                        src={`${WEBCAM_SERVER_URL}/traffic-stream/${camera.id}`}
                         alt="Live Camera Stream"
                         className="w-full h-full object-cover"
                         onError={(e) => {
@@ -755,7 +760,7 @@ export default function TrafficCameraMonitor() {
                     {/* Connect Button */}
                     {!camera.cameraConnected && (
                       <a 
-                        href={`${CAMERA_SERVER_URL}/traffic/connect?camera_id=${camera.id}`}
+                        href={`${WEBCAM_SERVER_URL}/webcam?mode=traffic&camera_id=${camera.id}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="mt-3 w-full px-3 py-2 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
@@ -818,7 +823,7 @@ export default function TrafficCameraMonitor() {
               />
             ) : selectedCamera.cameraConnected ? (
               <img 
-                src={`${CAMERA_SERVER_URL}/traffic-stream/${selectedCamera.id}`}
+                src={`${WEBCAM_SERVER_URL}/traffic-stream/${selectedCamera.id}`}
                 alt="Live Camera Stream"
                 className="w-full h-full object-contain"
               />
@@ -828,7 +833,7 @@ export default function TrafficCameraMonitor() {
                 <p className="text-white text-2xl font-medium mb-3">{selectedCamera.name}</p>
                 <p className="text-orange-400 text-lg animate-pulse">⏳ Waiting for camera feed...</p>
                 <a 
-                  href={`${CAMERA_SERVER_URL}/traffic/connect?camera_id=${selectedCamera.id}`}
+                  href={`${WEBCAM_SERVER_URL}/webcam?mode=traffic&camera_id=${selectedCamera.id}`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="mt-8 px-6 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
