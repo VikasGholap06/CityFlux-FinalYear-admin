@@ -1,348 +1,402 @@
 "use client";
 
-import { MapContainer, TileLayer, Marker, Popup } from "react-leaflet";
-import MarkerClusterGroup from "react-leaflet-cluster";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "../../services/firebase";
-import { useEffect, useState } from "react";
-import L from "leaflet";
 
-import "leaflet/dist/leaflet.css";
+const SOLAPUR_CENTER = { lat: 17.6599, lng: 75.9064 };
 
-export default function MapComponent(){
+export default function MapComponent() {
+  const [reports, setReports] = useState([]);
+  const [parkingAreas, setParkingAreas] = useState([]);
+  const [filter, setFilter] = useState("all");
+  const [mapReady, setMapReady] = useState(false);
+  const [mapError, setMapError] = useState("");
 
-const [reports,setReports] = useState([]);
-const [parkingAreas, setParkingAreas] = useState([]);
-const [filter,setFilter] = useState("all");
+  const mapContainerRef = useRef(null);
+  const mapRef = useRef(null);
+  const markersRef = useRef([]);
+  const hasInitializedViewportRef = useRef(false);
 
-const solapur = [17.6599, 75.9064]; // Solapur
+  const mapsApiKey = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY;
 
-useEffect(()=>{
+  useEffect(() => {
+    const unsubReports = onSnapshot(collection(db, "reports"), (snapshot) => {
+      const data = snapshot.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      }));
+      setReports(data);
+    });
 
-// Listen to reports
-const unsubReports = onSnapshot(collection(db,"reports"),(snapshot)=>{
-const data = snapshot.docs.map(doc=>({
-id:doc.id,
-...doc.data()
-}));
-setReports(data);
-});
+    const unsubParking = onSnapshot(collection(db, "parking"), (snapshot) => {
+      const data = snapshot.docs.map((doc) => {
+        const docData = doc.data();
+        let locationObj = null;
 
-// Listen to parking areas from Firebase
-const unsubParking = onSnapshot(collection(db, "parking"), (snapshot) => {
-const data = snapshot.docs.map(doc => {
-  const docData = doc.data();
-  
-  // Handle GeoPoint or array format for location
-  let locationArray = null;
-  if (docData.location) {
-    if (docData.location.latitude !== undefined && docData.location.longitude !== undefined) {
-      // GeoPoint format
-      locationArray = [docData.location.latitude, docData.location.longitude];
-    } else if (Array.isArray(docData.location)) {
-      // Array format
-      locationArray = docData.location;
+        if (docData.location) {
+          if (
+            docData.location.latitude !== undefined &&
+            docData.location.longitude !== undefined
+          ) {
+            locationObj = {
+              lat: docData.location.latitude,
+              lng: docData.location.longitude,
+            };
+          } else if (Array.isArray(docData.location) && docData.location.length === 2) {
+            locationObj = {
+              lat: Number(docData.location[0]),
+              lng: Number(docData.location[1]),
+            };
+          }
+        }
+
+        return {
+          id: doc.id,
+          address: docData.address,
+          totalSlots: docData.totalSlots,
+          availableSlots: docData.availableSlots,
+          isLegal: docData.isLegal,
+          location: locationObj,
+        };
+      });
+
+      setParkingAreas(data);
+    });
+
+    return () => {
+      unsubReports();
+      unsubParking();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mapsApiKey) {
+      setMapError("Google Maps API key missing. Set NEXT_PUBLIC_GOOGLE_MAPS_API_KEY in .env.local");
+      return;
     }
-  }
-  
-  return {
-    id: doc.id,
-    address: docData.address,
-    totalSlots: docData.totalSlots,
-    availableSlots: docData.availableSlots,
-    isLegal: docData.isLegal,
-    location: locationArray
-  };
-});
-setParkingAreas(data);
-});
 
-return () => {
-  unsubReports();
-  unsubParking();
-};
+    let isMounted = true;
 
-},[]);
+    const initMap = async () => {
+      try {
+        if (!window.google || !window.google.maps) {
+          await loadGoogleMapsScript(mapsApiKey);
+        }
 
+        if (!isMounted || !mapContainerRef.current) return;
 
-// marker colors based on report type
+        mapRef.current = new window.google.maps.Map(mapContainerRef.current, {
+          center: SOLAPUR_CENTER,
+          zoom: 13,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: true,
+        });
 
-function getIcon(type){
+        setMapReady(true);
+      } catch (error) {
+        setMapError("Failed to load Google Maps.");
+      }
+    };
 
-let color="blue";
+    initMap();
 
-if(type==="accident") color="red";
-if(type==="parking") color="orange";
-if(type==="traffic") color="purple";
-if(type==="parking_area") color="#10b981"; // Green for parking areas
+    return () => {
+      isMounted = false;
+      clearMarkers(markersRef.current);
+      markersRef.current = [];
+    };
+  }, [mapsApiKey]);
 
-return L.divIcon({
-className:"custom-marker",
-html:`<div style="
-background:${color};
-width:14px;
-height:14px;
-border-radius:50%;
-border:3px solid white"></div>`
-});
+  const filteredReports = useMemo(() => {
+    if (filter === "all") return reports;
+    if (filter === "parking_areas") return [];
+    return reports.filter((r) => r.type === filter);
+  }, [reports, filter]);
 
-}
+  const showParkingAreas = filter === "all" || filter === "parking_areas";
 
-// Parking area icon (larger, with P symbol)
-function getParkingIcon(isLegal, occupancyRate) {
-const color = !isLegal ? "#ef4444" : occupancyRate > 80 ? "#f59e0b" : "#10b981";
-return L.divIcon({
-  className: "parking-marker",
-  html: `<div style="
-    background:${color};
-    width:28px;
-    height:28px;
-    border-radius:6px;
-    border:3px solid white;
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    color:white;
-    font-weight:bold;
-    font-size:14px;
-    box-shadow:0 2px 6px rgba(0,0,0,0.3)">P</div>`
-});
-}
+  useEffect(() => {
+    if (!mapReady || !mapRef.current || !window.google?.maps) return;
 
-const filteredReports =
-filter==="all"
-? reports
-: filter === "parking_areas"
-? [] // Show only parking areas
-: reports.filter(r=>r.type===filter);
+    clearMarkers(markersRef.current);
+    markersRef.current = [];
 
-const showParkingAreas = filter === "all" || filter === "parking_areas";
+    const nextMarkers = [];
+    const bounds = new window.google.maps.LatLngBounds();
+    let hasMarkers = false;
 
+    for (const report of filteredReports) {
+      if (!isValidCoordinate(report.latitude, report.longitude)) continue;
 
-return(
+      const position = {
+        lat: Number(report.latitude),
+        lng: Number(report.longitude),
+      };
 
-<div>
+      const marker = new window.google.maps.Marker({
+        position,
+        map: mapRef.current,
+        title: report.title || "Report",
+        icon: {
+          path: window.google.maps.SymbolPath.CIRCLE,
+          fillColor: getReportColor(report.type),
+          fillOpacity: 1,
+          strokeColor: "#ffffff",
+          strokeWeight: 2,
+          scale: 8,
+        },
+      });
 
-{/* FILTER BAR */}
+      const infoWindow = new window.google.maps.InfoWindow({
+        content: buildReportInfoHtml(report),
+      });
 
-<div style={{
-marginBottom:"10px",
-display:"flex",
-gap:"10px",
-flexWrap:"wrap"
-}}>
+      marker.addListener("click", () => infoWindow.open({ map: mapRef.current, anchor: marker }));
+      nextMarkers.push(marker);
+      bounds.extend(position);
+      hasMarkers = true;
+    }
 
-<button onClick={()=>setFilter("all")} 
-  className={`primary-btn ${filter === "all" ? "active" : ""}`}
-  style={{background: filter === "all" ? "#2563eb" : "#64748b"}}>
-All
-</button>
+    if (showParkingAreas) {
+      for (const area of parkingAreas) {
+        if (!area.location || !isValidCoordinate(area.location.lat, area.location.lng)) continue;
 
-<button onClick={()=>setFilter("accident")} 
-  className={`primary-btn ${filter === "accident" ? "active" : ""}`}
-  style={{background: filter === "accident" ? "#ef4444" : "#64748b"}}>
-Accidents
-</button>
+        const occupancyRate =
+          Number(area.totalSlots) > 0
+            ? Math.round(((Number(area.totalSlots) - Number(area.availableSlots)) / Number(area.totalSlots)) * 100)
+            : 0;
 
-<button onClick={()=>setFilter("parking")} 
-  className={`primary-btn ${filter === "parking" ? "active" : ""}`}
-  style={{background: filter === "parking" ? "#f97316" : "#64748b"}}>
-Parking Issues
-</button>
+        const markerColor = getParkingColor(Boolean(area.isLegal), occupancyRate);
 
-<button onClick={()=>setFilter("traffic")} 
-  className={`primary-btn ${filter === "traffic" ? "active" : ""}`}
-  style={{background: filter === "traffic" ? "#8b5cf6" : "#64748b"}}>
-Traffic
-</button>
+        const position = { lat: Number(area.location.lat), lng: Number(area.location.lng) };
 
-<button onClick={()=>setFilter("parking_areas")} 
-  className={`primary-btn ${filter === "parking_areas" ? "active" : ""}`}
-  style={{background: filter === "parking_areas" ? "#10b981" : "#64748b"}}>
-🅿 Parking Areas ({parkingAreas.length})
-</button>
+        const marker = new window.google.maps.Marker({
+          position,
+          map: mapRef.current,
+          title: area.address || "Parking Area",
+          label: { text: "P", color: "#ffffff", fontWeight: "700" },
+          icon: {
+            path: window.google.maps.SymbolPath.CIRCLE,
+            fillColor: markerColor,
+            fillOpacity: 1,
+            strokeColor: "#ffffff",
+            strokeWeight: 2,
+            scale: 11,
+          },
+        });
 
-</div>
+        const infoWindow = new window.google.maps.InfoWindow({
+          content: buildParkingInfoHtml(area, occupancyRate),
+        });
 
+        marker.addListener("click", () => infoWindow.open({ map: mapRef.current, anchor: marker }));
+        nextMarkers.push(marker);
+        bounds.extend(position);
+        hasMarkers = true;
+      }
+    }
 
+    markersRef.current = nextMarkers;
 
-<MapContainer
-center={solapur}
-zoom={13}
-style={{height:"500px",width:"100%",borderRadius:"16px"}}
->
-
-<TileLayer
-url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-/>
-
-
-<MarkerClusterGroup>
-
-{/* Reports markers */}
-{filteredReports.map((report)=>{
-
-if(!report.latitude || !report.longitude) return null;
-
-return(
-
-<Marker
-key={report.id}
-position={[report.latitude,report.longitude]}
-icon={getIcon(report.type)}
->
-
-<Popup>
-
-<div style={{width:"220px"}}>
-
-<h3>{report.title}</h3>
-
-<p>{report.description}</p>
-
-<p>
-<b>Status:</b> {report.status}
-</p>
-
-<p>
-<b>Type:</b> {report.type}
-</p>
-
-{report.imageUrl && (
-<img
-src={report.imageUrl}
-style={{
-width:"100%",
-borderRadius:"8px",
-marginTop:"6px"
-}}
-/>
-)}
-
-{/* ADMIN ACTIONS */}
-
-<div style={{
-marginTop:"8px",
-display:"flex",
-gap:"6px"
-}}>
-
-<button className="primary-btn">
-Resolve
-</button>
-
-<button className="primary-btn">
-Dispatch
-</button>
-
-</div>
-
-</div>
-
-</Popup>
-
-</Marker>
-
-)
-
-})}
-
-{/* Parking Areas markers */}
-{showParkingAreas && parkingAreas.map((area) => {
-  if (!area.location || area.location.length !== 2) return null;
-  
-  const occupancyRate = area.totalSlots > 0 
-    ? Math.round(((area.totalSlots - area.availableSlots) / area.totalSlots) * 100)
-    : 0;
+    if (!hasInitializedViewportRef.current) {
+      if (hasMarkers) {
+        mapRef.current.fitBounds(bounds, 60);
+      }
+      hasInitializedViewportRef.current = true;
+    }
+  }, [filteredReports, parkingAreas, showParkingAreas, mapReady]);
 
   return (
-    <Marker
-      key={`parking-${area.id}`}
-      position={[area.location[0], area.location[1]]}
-      icon={getParkingIcon(area.isLegal, occupancyRate)}
-    >
-      <Popup>
-        <div style={{width:"240px"}}>
-          <h3 style={{margin:"0 0 8px 0", color:"#1e40af"}}>
-            🅿 {area.address}
-          </h3>
-          
-          <div style={{
-            display:"flex",
-            alignItems:"center",
-            gap:"8px",
-            marginBottom:"8px"
-          }}>
-            <span style={{
-              padding:"2px 8px",
-              borderRadius:"12px",
-              fontSize:"12px",
-              fontWeight:"600",
-              background: area.isLegal ? "#dcfce7" : "#fee2e2",
-              color: area.isLegal ? "#166534" : "#991b1b"
-            }}>
-              {area.isLegal ? "✓ Legal" : "✗ Illegal"}
-            </span>
-          </div>
+    <div>
+      <div
+        style={{
+          marginBottom: "10px",
+          display: "flex",
+          gap: "10px",
+          flexWrap: "wrap",
+        }}
+      >
+        <button
+          onClick={() => setFilter("all")}
+          className={`primary-btn ${filter === "all" ? "active" : ""}`}
+          style={{ background: filter === "all" ? "#2563eb" : "#64748b" }}
+        >
+          All
+        </button>
 
-          <div style={{
-            background:"#f1f5f9",
-            padding:"10px",
-            borderRadius:"8px",
-            marginBottom:"8px"
-          }}>
-            <div style={{display:"flex", justifyContent:"space-between", marginBottom:"4px"}}>
-              <span>Total Slots:</span>
-              <strong>{area.totalSlots}</strong>
-            </div>
-            <div style={{display:"flex", justifyContent:"space-between", marginBottom:"4px"}}>
-              <span>Available:</span>
-              <strong style={{color: area.availableSlots > 0 ? "#16a34a" : "#dc2626"}}>
-                {area.availableSlots}
-              </strong>
-            </div>
-            <div style={{display:"flex", justifyContent:"space-between"}}>
-              <span>Occupancy:</span>
-              <strong style={{color: occupancyRate > 80 ? "#dc2626" : "#16a34a"}}>
-                {occupancyRate}%
-              </strong>
-            </div>
-          </div>
+        <button
+          onClick={() => setFilter("accident")}
+          className={`primary-btn ${filter === "accident" ? "active" : ""}`}
+          style={{ background: filter === "accident" ? "#ef4444" : "#64748b" }}
+        >
+          Accidents
+        </button>
 
-          {/* Occupancy bar */}
-          <div style={{
-            background:"#e2e8f0",
-            borderRadius:"4px",
-            height:"8px",
-            marginBottom:"8px"
-          }}>
-            <div style={{
-              background: occupancyRate > 80 ? "#ef4444" : occupancyRate > 50 ? "#f59e0b" : "#22c55e",
-              borderRadius:"4px",
-              height:"100%",
-              width:`${occupancyRate}%`,
-              transition:"width 0.3s"
-            }}></div>
-          </div>
+        <button
+          onClick={() => setFilter("parking")}
+          className={`primary-btn ${filter === "parking" ? "active" : ""}`}
+          style={{ background: filter === "parking" ? "#f97316" : "#64748b" }}
+        >
+          Parking Issues
+        </button>
 
-          <div style={{
-            fontSize:"11px",
-            color:"#64748b"
-          }}>
-            📍 {area.location[0].toFixed(4)}, {area.location[1].toFixed(4)}
-          </div>
+        <button
+          onClick={() => setFilter("traffic")}
+          className={`primary-btn ${filter === "traffic" ? "active" : ""}`}
+          style={{ background: filter === "traffic" ? "#8b5cf6" : "#64748b" }}
+        >
+          Traffic
+        </button>
+
+        <button
+          onClick={() => setFilter("parking_areas")}
+          className={`primary-btn ${filter === "parking_areas" ? "active" : ""}`}
+          style={{ background: filter === "parking_areas" ? "#10b981" : "#64748b" }}
+        >
+          🅿 Parking Areas ({parkingAreas.length})
+        </button>
+      </div>
+
+      {mapError ? (
+        <div
+          style={{
+            height: "500px",
+            width: "100%",
+            borderRadius: "16px",
+            border: "1px solid #fecaca",
+            background: "#fef2f2",
+            color: "#b91c1c",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "16px",
+            textAlign: "center",
+            fontWeight: 600,
+          }}
+        >
+          {mapError}
         </div>
-      </Popup>
-    </Marker>
+      ) : (
+        <div
+          ref={mapContainerRef}
+          style={{
+            height: "500px",
+            width: "100%",
+            borderRadius: "16px",
+            overflow: "hidden",
+            background: "#e2e8f0",
+          }}
+        />
+      )}
+    </div>
   );
-})}
+}
 
-</MarkerClusterGroup>
+function isValidCoordinate(lat, lng) {
+  const latNum = Number(lat);
+  const lngNum = Number(lng);
+  return Number.isFinite(latNum) && Number.isFinite(lngNum);
+}
 
-</MapContainer>
+function getReportColor(type) {
+  if (type === "accident") return "#ef4444";
+  if (type === "parking") return "#f97316";
+  if (type === "traffic") return "#8b5cf6";
+  return "#3b82f6";
+}
 
-</div>
+function getParkingColor(isLegal, occupancyRate) {
+  if (!isLegal) return "#ef4444";
+  if (occupancyRate > 80) return "#f59e0b";
+  return "#10b981";
+}
 
-)
+function buildReportInfoHtml(report) {
+  const title = escapeHtml(report.title || "Report");
+  const description = escapeHtml(report.description || "No description");
+  const status = escapeHtml(report.status || "unknown");
+  const type = escapeHtml(report.type || "unknown");
+  const imageHtml = report.imageUrl
+    ? `<img src="${escapeHtml(report.imageUrl)}" style="width:100%;border-radius:8px;margin-top:6px;" alt="Report" />`
+    : "";
 
+  return `
+    <div style="width:220px">
+      <h3 style="margin:0 0 6px 0">${title}</h3>
+      <p style="margin:0 0 6px 0">${description}</p>
+      <p style="margin:0 0 4px 0"><b>Status:</b> ${status}</p>
+      <p style="margin:0 0 4px 0"><b>Type:</b> ${type}</p>
+      ${imageHtml}
+    </div>
+  `;
+}
+
+function buildParkingInfoHtml(area, occupancyRate) {
+  const address = escapeHtml(area.address || "Parking Area");
+  const legalLabel = area.isLegal ? "✓ Legal" : "✗ Illegal";
+  const legalBg = area.isLegal ? "#dcfce7" : "#fee2e2";
+  const legalColor = area.isLegal ? "#166534" : "#991b1b";
+  const barColor = occupancyRate > 80 ? "#ef4444" : occupancyRate > 50 ? "#f59e0b" : "#22c55e";
+
+  return `
+    <div style="width:240px">
+      <h3 style="margin:0 0 8px 0;color:#1e40af">🅿 ${address}</h3>
+      <div style="margin-bottom:8px">
+        <span style="padding:2px 8px;border-radius:12px;font-size:12px;font-weight:600;background:${legalBg};color:${legalColor}">
+          ${legalLabel}
+        </span>
+      </div>
+      <div style="background:#f1f5f9;padding:10px;border-radius:8px;margin-bottom:8px">
+        <div style="display:flex;justify-content:space-between;margin-bottom:4px"><span>Total Slots:</span><strong>${Number(area.totalSlots) || 0}</strong></div>
+        <div style="display:flex;justify-content:space-between;margin-bottom:4px"><span>Available:</span><strong>${Number(area.availableSlots) || 0}</strong></div>
+        <div style="display:flex;justify-content:space-between"><span>Occupancy:</span><strong>${occupancyRate}%</strong></div>
+      </div>
+      <div style="background:#e2e8f0;border-radius:4px;height:8px;margin-bottom:8px">
+        <div style="background:${barColor};border-radius:4px;height:100%;width:${occupancyRate}%"></div>
+      </div>
+      <div style="font-size:11px;color:#64748b">
+        📍 ${Number(area.location?.lat || 0).toFixed(4)}, ${Number(area.location?.lng || 0).toFixed(4)}
+      </div>
+    </div>
+  `;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function clearMarkers(markers) {
+  for (const marker of markers) marker.setMap(null);
+}
+
+function loadGoogleMapsScript(apiKey) {
+  if (window.google && window.google.maps) return Promise.resolve();
+
+  const existingScript = document.querySelector('script[data-google-maps-script="true"]');
+  if (existingScript) {
+    return new Promise((resolve, reject) => {
+      existingScript.addEventListener("load", () => resolve(), { once: true });
+      existingScript.addEventListener("error", () => reject(new Error("Google Maps script failed to load")), {
+        once: true,
+      });
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(apiKey)}`;
+    script.async = true;
+    script.defer = true;
+    script.setAttribute("data-google-maps-script", "true");
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Google Maps script failed to load"));
+    document.head.appendChild(script);
+  });
 }
