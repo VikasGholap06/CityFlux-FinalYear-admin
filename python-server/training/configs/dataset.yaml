@@ -1,0 +1,21 @@
+# CityFlux Vehicle Dataset Configuration for YOLOv8 Training
+# Dataset paths (relative to this config file)
+
+path: ../dataset  # Root dataset directory
+train: images/train  # Training images (relative to 'path')  
+val: images/val      # Validation images (relative to 'path')
+test: images/test    # Test images (relative to 'path')
+
+# Classes
+nc: 4  # number of classes
+names: 
+  0: car
+  1: bike
+  2: truck  
+  3: bus
+
+# Download script (optional)
+# download: |
+#   # Add download script for external dataset if needed
+#   # curl -L "dataset_url" -o dataset.zip
+#   # unzip dataset.zip

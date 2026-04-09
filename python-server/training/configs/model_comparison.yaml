@@ -1,0 +1,81 @@
+# Model Comparison Configuration
+# Compare different YOLO variants for CityFlux Vehicle Detection
+
+# Models to Compare
+models:
+  nano:
+    path: yolov8n.pt
+    name: "YOLOv8n (Nano)"
+    description: "Fastest, smallest model for real-time detection"
+    target_inference_time: 10  # ms
+    target_model_size: 6       # MB
+    
+  small:
+    path: yolov8s.pt  
+    name: "YOLOv8s (Small)"
+    description: "Balanced speed-accuracy model"
+    target_inference_time: 15  # ms
+    target_model_size: 22      # MB
+    
+  medium:
+    path: yolov8m.pt
+    name: "YOLOv8m (Medium)" 
+    description: "Higher accuracy model"
+    target_inference_time: 25  # ms
+    target_model_size: 52      # MB
+    
+  large:
+    path: yolov8l.pt
+    name: "YOLOv8l (Large)"
+    description: "High accuracy, slower inference"
+    target_inference_time: 40  # ms
+    target_model_size: 88      # MB
+
+# Evaluation Settings
+evaluation:
+  dataset: dataset.yaml
+  imgsz: 640
+  device: 0
+  batch: 16
+  conf: 0.25
+  iou: 0.6
+  
+# Performance Benchmarking
+benchmark:
+  iterations: 100          # Inference iterations for timing
+  warmup_iterations: 10    # Warmup runs
+  input_size: [640, 640]  # Input image size
+  
+# Comparison Metrics
+metrics_to_compare:
+  - map50               # mAP@0.5
+  - map50_95           # mAP@0.5:0.95  
+  - precision          # Overall precision
+  - recall            # Overall recall
+  - inference_time    # Average inference time (ms)
+  - model_size        # Model file size (MB)
+  - fps              # Frames per second
+  - gpu_memory       # GPU memory usage (MB)
+
+# Export Formats for Deployment
+export_formats:
+  - onnx             # ONNX for cross-platform
+  - torchscript     # TorchScript for PyTorch
+  - tensorrt        # TensorRT for NVIDIA GPUs
+  - openvino        # OpenVINO for Intel hardware
+
+# Deployment Scenarios
+deployment_targets:
+  real_time:
+    max_inference_time: 20  # ms
+    min_fps: 30
+    preferred_models: [nano, small]
+    
+  high_accuracy:
+    min_map50: 0.85
+    preferred_models: [medium, large]
+    
+  balanced:
+    max_inference_time: 25  # ms
+    min_map50: 0.80
+    preferred_models: [small, medium]

@@ -1,0 +1,56 @@
+# Validation Configuration for Trained Models
+# CityFlux Vehicle Detection Validation
+
+# Validation Settings
+data: dataset.yaml      # Dataset configuration
+imgsz: 640             # Image size for validation
+device: 0              # GPU device (0, 1, 2, etc. or 'cpu')
+batch: 32              # Validation batch size
+conf: 0.25             # Confidence threshold
+iou: 0.6              # IoU threshold for NMS
+max_det: 1000         # Maximum detections per image
+half: False           # Use FP16 half-precision inference
+dnn: False            # Use OpenCV DNN for ONNX inference
+plots: True           # Save plots during validation
+save_txt: True        # Save results to *.txt
+save_conf: True       # Save confidences in labels
+save_json: True       # Save results in JSON format
+save_hybrid: False    # Save hybrid version of labels
+rect: True            # Rectangular inference
+split: val            # Dataset split to validate on
+
+# Metrics Configuration  
+save_plots: True      # Save validation plots
+save_metrics: True    # Save metrics to file
+
+# Output Settings
+project: ../logs/validation    # Project directory
+name: validation_run          # Experiment name
+exist_ok: True               # Allow existing project/name
+verbose: True                # Verbose output
+
+# Performance Metrics to Track
+target_metrics:
+  map50: 0.85          # Target mAP@0.5 (85%)
+  map50_95: 0.70       # Target mAP@0.5:0.95 (70%)
+  precision: 0.90      # Target precision (90%)
+  recall: 0.80         # Target recall (80%)
+  
+# Per-class targets
+class_targets:
+  car:
+    precision: 0.92
+    recall: 0.85
+    map50: 0.88
+  bike:
+    precision: 0.88
+    recall: 0.75  # Lower due to occlusion
+    map50: 0.80
+  truck:
+    precision: 0.90
+    recall: 0.80
+    map50: 0.85
+  bus:
+    precision: 0.95
+    recall: 0.85  # Easier to detect due to size
+    map50: 0.90

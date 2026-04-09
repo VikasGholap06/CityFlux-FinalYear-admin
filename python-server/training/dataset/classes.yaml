@@ -1,0 +1,29 @@
+# Vehicle Detection Classes for YOLO Training
+# Based on current CityFlux implementation
+
+# Class mapping (0-indexed for YOLO training)
+names:
+  0: car
+  1: bike        # Includes both motorcycle and bicycle 
+  2: truck
+  3: bus
+
+# Original COCO class mappings (for reference):
+# COCO ID 2 -> car (class 0)
+# COCO ID 3 -> motorcycle -> bike (class 1) 
+# COCO ID 1 -> bicycle -> bike (class 1)
+# COCO ID 7 -> truck (class 2)
+# COCO ID 5 -> bus (class 3)
+
+# Dataset split ratios
+train: 0.70  # 70% for training
+val: 0.20    # 20% for validation  
+test: 0.10   # 10% for testing
+
+# Image formats supported
+image_formats: ['.jpg', '.jpeg', '.png', '.bmp']
+
+# Annotation format: YOLO txt
+# Each line: class_id center_x center_y width height (normalized 0-1)
+
+nc: 4  # number of classes

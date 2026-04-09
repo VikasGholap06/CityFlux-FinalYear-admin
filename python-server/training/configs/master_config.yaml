@@ -1,0 +1,169 @@
+# Master Configuration for CityFlux YOLO Vehicle Detection Training
+# Central configuration management for all training scenarios
+
+# Project Settings
+project:
+  name: "CityFlux Vehicle Detection"
+  version: "1.0.0"
+  description: "YOLO training for robust vehicle counting in Indian parking and traffic scenarios"
+  
+# Paths Configuration
+paths:
+  dataset_root: "../dataset"
+  models_dir: "../models"
+  logs_dir: "../logs" 
+  scripts_dir: "../scripts"
+  configs_dir: "."
+  
+# Available Training Configurations
+training_configs:
+  parking:
+    config_file: "train_parking.yaml"
+    description: "Optimized for parking scenarios with overhead/angled views"
+    model: "yolov8s.pt"
+    epochs: 100
+    use_case: ["parking_lots", "garages", "street_parking"]
+    
+  traffic:
+    config_file: "train_traffic.yaml" 
+    description: "Optimized for traffic monitoring with real-time constraints"
+    model: "yolov8n.pt"
+    epochs: 150
+    use_case: ["road_traffic", "intersections", "highway"]
+    
+  finetune:
+    config_file: "train_finetune.yaml"
+    description: "Fine-tuning pretrained model for domain adaptation"
+    model: "yolov8m.pt"
+    epochs: 50
+    use_case: ["domain_adaptation", "transfer_learning"]
+
+# Model Variants Available
+model_variants:
+  nano:
+    file: "yolov8n.pt"
+    params: 3.2M
+    size_mb: 6.2
+    inference_ms: 8.7
+    map50: 0.37
+    use_case: "real_time"
+    
+  small:
+    file: "yolov8s.pt"
+    params: 11.2M
+    size_mb: 21.8
+    inference_ms: 9.9
+    map50: 0.44
+    use_case: "balanced"
+    
+  medium:
+    file: "yolov8m.pt"
+    params: 25.9M
+    size_mb: 49.7
+    inference_ms: 15.8
+    map50: 0.50
+    use_case: "accuracy"
+    
+  large:
+    file: "yolov8l.pt"
+    params: 43.7M
+    size_mb: 83.7
+    inference_ms: 25.7
+    map50: 0.53
+    use_case: "high_accuracy"
+
+# Vehicle Classes (must match dataset.yaml)
+classes:
+  nc: 4  # number of classes
+  names:
+    0: car
+    1: bike
+    2: truck 
+    3: bus
+  
+  # Class-specific settings
+  class_weights: [1.0, 1.2, 1.0, 0.8]  # Boost bike detection, reduce bus false positives
+  
+# Hardware Configuration
+hardware:
+  gpu:
+    preferred: [0]  # Primary GPU
+    fallback: "cpu"
+    memory_limit: 8192  # MB
+    
+  training:
+    batch_size_auto: True
+    mixed_precision: True
+    gradient_checkpointing: False
+    
+# Default Hyperparameters (can be overridden in specific configs)
+defaults:
+  optimizer: "AdamW"
+  lr0: 0.01
+  lrf: 0.01
+  momentum: 0.937
+  weight_decay: 0.0005
+  warmup_epochs: 3.0
+  
+# Data Augmentation Presets
+augmentation_presets:
+  conservative:
+    hsv_h: 0.01
+    hsv_s: 0.4
+    hsv_v: 0.3
+    fliplr: 0.3
+    mosaic: 0.5
+    
+  standard:
+    hsv_h: 0.015
+    hsv_s: 0.7
+    hsv_v: 0.4
+    fliplr: 0.5
+    mosaic: 1.0
+    
+  aggressive:
+    hsv_h: 0.02
+    hsv_s: 0.8
+    hsv_v: 0.5
+    fliplr: 0.5
+    mosaic: 1.0
+    mixup: 0.1
+    copy_paste: 0.1
+
+# Validation Settings
+validation:
+  frequency: 1  # Validate every N epochs
+  save_best: True
+  save_last: True
+  early_stopping:
+    patience: 15
+    min_delta: 0.001
+    
+# Logging and Monitoring
+logging:
+  wandb:
+    enabled: False  # Set to True if using Weights & Biases
+    project: "cityflux-vehicle-detection"
+    
+  tensorboard:
+    enabled: True
+    log_dir: "../logs/tensorboard"
+    
+  save_frequency:
+    checkpoints: 10  # Save every N epochs
+    plots: 5        # Generate plots every N epochs
+
+# Deployment Configuration  
+deployment:
+  export_formats: ["onnx", "torchscript"]
+  optimization:
+    tensorrt: True   # Enable TensorRT optimization
+    int8: False     # INT8 quantization (requires calibration dataset)
+    half: True      # FP16 optimization
+    
+# Quality Thresholds
+quality_gates:
+  minimum_map50: 0.75      # Minimum acceptable mAP@0.5
+  minimum_precision: 0.85   # Minimum acceptable precision
+  minimum_recall: 0.70     # Minimum acceptable recall
+  maximum_inference_ms: 50  # Maximum acceptable inference time

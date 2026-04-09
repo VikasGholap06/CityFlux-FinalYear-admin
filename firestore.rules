@@ -175,7 +175,7 @@ service cloud.firestore {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // 🚫 PARKING VIOLATIONS COLLECTION
+    // 🚫 PARKING VIOLATIONS COLLECTION (Manual by Police)
     // - Police can create violations (officerId must match auth uid)
     // - All authenticated users can read violations
     // - Police can update violations (status, notes, etc.)
@@ -191,6 +191,28 @@ service cloud.firestore {
 
       // Police can update violations
       // Admin can also update violations
+      allow update: if isPolice() || isAdmin();
+
+      // No one can delete violations (maintain audit trail)
+      allow delete: if false;
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    // 📹 PARKING CAMERA VIOLATIONS COLLECTION (Auto by Camera)
+    // - Camera system can create violations (public write for automation)
+    // - All authenticated users can read violations
+    // - Police/Admin can update violations (status, notes, review)
+    // - No one can delete violations (maintain audit trail)
+    // ═══════════════════════════════════════════════════════════
+    match /parking-camera-violation/{violationId} {
+      // All authenticated users can read camera violations
+      allow read: if isAuthenticated();
+
+      // Public write for camera system automation
+      // Camera server doesn't have authentication
+      allow create: if true;
+
+      // Police and Admin can update violations (review, status change)
       allow update: if isPolice() || isAdmin();
 
       // No one can delete violations (maintain audit trail)

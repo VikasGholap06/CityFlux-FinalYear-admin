@@ -1,0 +1,12 @@
+batch: 2
+data: sample_dataset.yaml
+device: cpu
+epochs: 3
+exist_ok: true
+imgsz: 640
+model: yolov8n.pt
+name: sample_test
+pretrained: true
+project: ../logs/test_training
+save_period: 1
+verbose: true

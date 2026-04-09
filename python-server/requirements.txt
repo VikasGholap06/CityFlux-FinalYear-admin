@@ -1,32 +1,44 @@
-# CityFlux Real-Time Camera Server Dependencies v3.0
+# CityFlux Real-Time Camera Server Dependencies v4.0
 # Install: pip install -r requirements.txt
+# For PaddleOCR: pip install paddlepaddle paddleocr (separate install)
 
-# Web Framework
+# ==================== WEB FRAMEWORK ====================
 fastapi>=0.109.0
 uvicorn[standard]>=0.27.0
 
-# Image Processing & AI
+# ==================== IMAGE PROCESSING & AI ====================
 opencv-python>=4.9.0
 numpy>=1.21.0
 Pillow>=10.0.0
 
-# YOLOv8 for accurate vehicle detection
+# YOLOv8 for vehicle + plate detection
 ultralytics>=8.0.0
 
-# OCR for number plate detection
+# ==================== OCR ENGINES ====================
 # EasyOCR - Primary OCR engine (required)
 easyocr>=1.7.0
 
-# PaddleOCR - Optional but MORE ACCURATE for plates
-# Install separately if needed: pip install paddlepaddle paddleocr
+# PaddleOCR - HIGHLY RECOMMENDED for best plate accuracy
+# Install separately: pip install paddlepaddle paddleocr
+# Windows/Mac with GPU: pip install paddlepaddle-gpu paddleocr
 # paddleocr>=2.7.0
 
-# Async & WebSocket support
+# ==================== VEHICLE TRACKING ====================
+# Optional: For better temporal consistency
+# lap>=0.4  # Linear Assignment Problem solver
+# filterpy>=1.4  # Kalman filtering
+
+# ==================== ASYNC & WEBSOCKET ====================
 websockets>=12.0
 python-multipart>=0.0.6
 
-# HTTP Client for Firebase REST API
+# ==================== HTTP & FIREBASE ====================
 httpx>=0.25.0
+firebase-admin>=6.5.0
 
-# SSL certificate generation
+# ==================== SECURITY ====================
 cryptography>=41.0.0
+
+# ==================== UTILITIES ====================
+# dataclasses (built-in Python 3.7+)
+# typing (built-in)
