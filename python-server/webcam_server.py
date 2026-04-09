@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -57,7 +58,8 @@ except ImportError as e:
 FIREBASE_CONFIG = {
     "apiKey": "AIzaSyBJX0hmi01TiQuSt0ZouAdoq1wFOz8g2mo",
     "projectId": "cityflux-1adab",
-    "databaseURL": "https://cityflux-1adab-default-rtdb.firebaseio.com"
+    "databaseURL": "https://cityflux-1adab-default-rtdb.firebaseio.com",
+    "storageBucket": os.getenv("FIREBASE_STORAGE_BUCKET", "cityflux-1adab.firebasestorage.app"),
 }
 
 FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_CONFIG['projectId']}/databases/(default)/documents"
@@ -970,14 +972,65 @@ def sanitize_detections_for_count(frame: np.ndarray, detections: List[dict]) -> 
 violation_tracker: Dict[str, dict] = {}
 
 # Grace period before capturing violation (10 seconds)
-VIOLATION_GRACE_PERIOD = 10
+VIOLATION_GRACE_PERIOD = 5
 
 # Stable count tracker - needs 3 consecutive over-capacity readings
 stable_count_tracker: Dict[str, List[int]] = {}
 STABLE_COUNT_THRESHOLD = 3  # Keep at 3 for good balance
 
 # Minimum time between captures (2 minutes = 120 seconds)
-MIN_CAPTURE_INTERVAL = 120
+MIN_CAPTURE_INTERVAL = 30
+ENTRY_OVERFLOW_LATCH_SECONDS = 8
+
+
+def _is_same_vehicle_detection(det_a: dict, det_b: dict) -> bool:
+    """Heuristic matching between detections across frames."""
+    box_a = det_a.get("bbox", [0, 0, 0, 0])
+    box_b = det_b.get("bbox", [0, 0, 0, 0])
+    if len(box_a) != 4 or len(box_b) != 4:
+        return False
+
+    iou = parking_ai._box_iou(box_a, box_b)
+    if iou >= 0.25:
+        return True
+
+    overlap_min = parking_ai._box_overlap_min_ratio(box_a, box_b)
+    if overlap_min >= 0.45:
+        return True
+
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    acx, acy = (ax1 + ax2) / 2.0, (ay1 + ay2) / 2.0
+    bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+    center_dist = ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5
+    return center_dist <= 45
+
+
+def _find_new_vehicle_entries(previous_detections: List[dict], current_detections: List[dict]) -> List[dict]:
+    """Return detections that appear to be newly entered in the current frame."""
+    if not current_detections:
+        return []
+    if not previous_detections:
+        return list(current_detections)
+
+    unmatched_current: List[dict] = []
+    used_prev_indexes = set()
+
+    for current in current_detections:
+        matched_idx = None
+        for idx, prev in enumerate(previous_detections):
+            if idx in used_prev_indexes:
+                continue
+            if _is_same_vehicle_detection(current, prev):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            used_prev_indexes.add(matched_idx)
+        else:
+            unmatched_current.append(current)
+
+    return unmatched_current
+
 
 async def check_and_handle_violation(
     camera_id: str, 
@@ -1018,10 +1071,23 @@ async def check_and_handle_violation(
             "warning_sent": False,
             "last_violation_time": 0,
             "violation_count": 0,
-            "last_warning_broadcast": 0  # Track last time we sent warning to dashboard
+            "last_warning_broadcast": 0,  # Track last time we sent warning to dashboard
+            "prev_detections": [],
+            "violator_bbox": None,
+            "was_over_capacity": False,
+            "pending_entry_until": 0.0,
         }
     
     tracker = violation_tracker[target_id]
+    previous_detections = tracker.get("prev_detections", [])
+    new_entries = _find_new_vehicle_entries(previous_detections, detections)
+
+    # Start violation only when a newly entered vehicle causes overflow.
+    has_new_overflow_entry = (vehicle_count > total_slots) and (len(new_entries) > 0)
+    if has_new_overflow_entry:
+        tracker["violator_bbox"] = (new_entries[0].get("bbox") or None)
+        tracker["pending_entry_until"] = current_time + ENTRY_OVERFLOW_LATCH_SECONDS
+    entry_latched = float(tracker.get("pending_entry_until", 0.0)) >= current_time
     
     is_stable_over = False
     if len(stable_count_tracker[target_id]) >= STABLE_COUNT_THRESHOLD:
@@ -1042,12 +1108,21 @@ async def check_and_handle_violation(
         # VIOLATION: More vehicles than slots
         
         if tracker["first_over_time"] is None:
+            if not (has_new_overflow_entry or entry_latched):
+                tracker["prev_detections"] = detections
+                tracker["was_over_capacity"] = vehicle_count > total_slots
+                return
+
             # First detection of overcapacity - START TIMER
             tracker["first_over_time"] = current_time
             tracker["warning_sent"] = False
             tracker["last_warning_broadcast"] = current_time
+            next_allowed_in = 0
+            if tracker["last_violation_time"] > 0:
+                next_allowed_in = max(0, int(MIN_CAPTURE_INTERVAL - (current_time - tracker["last_violation_time"])))
             print(f"\n🚨 [{target_name}] VIOLATION STARTED! Over by {over_count} vehicles")
-            print(f"   Grace period: 10 seconds | Next capture allowed in: {int(MIN_CAPTURE_INTERVAL - (current_time - tracker['last_violation_time']))}s\n")
+            print(f"   Grace period: {VIOLATION_GRACE_PERIOD} seconds | Next capture allowed in: {next_allowed_in}s\n")
+            print(f"   [DEBUG] first_over_time set to {tracker['first_over_time']} (current_time: {current_time})")
             
             # Send warning via WebSocket (ONLY ONCE when violation starts)
             warning_data = {
@@ -1073,6 +1148,8 @@ async def check_and_handle_violation(
             elapsed = current_time - tracker["first_over_time"]
             grace_remaining = max(0, VIOLATION_GRACE_PERIOD - elapsed)
             
+            print(f"   [DEBUG] Elapsed since over-capacity: {elapsed:.2f}s (grace remaining: {grace_remaining:.2f}s)")
+            print(f"   [DEBUG] Time since last violation: {time_since_last:.2f}s (min interval: {MIN_CAPTURE_INTERVAL}s)")
             if elapsed >= VIOLATION_GRACE_PERIOD:
                 # Grace period expired - CHECK IF WE CAN CAPTURE
                 
@@ -1080,6 +1157,7 @@ async def check_and_handle_violation(
                 
                 # MAJOR FIX: Minimum 2 minutes (120s) between captures
                 if time_since_last >= MIN_CAPTURE_INTERVAL:
+                    print(f"   [DEBUG] Grace expired and min interval passed. Proceeding to capture violation.")
                     print(f"\n📸 [{target_name}] CAPTURING VIOLATION! Over by {over_count} vehicles")
                     
                     # Capture evidence
@@ -1092,18 +1170,23 @@ async def check_and_handle_violation(
                         over_count=over_count,
                         frame=frame,
                         detections=detections,
-                        plates=recent_plates
+                        plates=recent_plates,
+                        violator_bbox=tracker.get("violator_bbox")
                     )
                     
                     if success:
+                        print(f"   [DEBUG] Violation successfully saved to Firebase.")
                         tracker["last_violation_time"] = current_time
                         tracker["violation_count"] += 1
+                        tracker["pending_entry_until"] = 0.0
                         
                         # DON'T reset timer - let it stay in violation state
                         # Only reset when actually back to normal capacity
                         
                         print(f"✅ Violation #{tracker['violation_count']} saved!")
                         print(f"   Next capture allowed in: {MIN_CAPTURE_INTERVAL} seconds\n")
+                    else:
+                        print(f"   [DEBUG] Violation NOT saved (save_violation_to_firebase returned False)")
                         
                         # Send violation alert to dashboard (ONLY ONCE when captured)
                         violation_alert = {
@@ -1123,7 +1206,10 @@ async def check_and_handle_violation(
                                 await dashboard.send_json(violation_alert)
                             except:
                                 pass
+                    # Prevent rapid repeated capture attempts when persistence fails.
+                    tracker["last_violation_time"] = current_time
                 else:
+                    print(f"   [DEBUG] Too soon to capture again. Waiting for min interval.")
                     # Too soon to capture again - just log silently (only once per minute)
                     if int(time_since_last) % 60 == 0 and int(time_since_last) > 0:
                         wait_time = int(MIN_CAPTURE_INTERVAL - time_since_last)
@@ -1163,6 +1249,8 @@ async def check_and_handle_violation(
             print(f"\n✅ [{target_name}] VIOLATION CLEARED - Back within capacity!\n")
             tracker["first_over_time"] = None
             tracker["warning_sent"] = False
+            tracker["violator_bbox"] = None
+            tracker["pending_entry_until"] = 0.0
             
             # Send cleared message (ONLY ONCE when state changes)
             cleared_data = {
@@ -1181,6 +1269,9 @@ async def check_and_handle_violation(
                 except:
                     pass
 
+    tracker["prev_detections"] = detections
+    tracker["was_over_capacity"] = vehicle_count > total_slots
+
 
 async def save_violation_to_firebase(
     camera_id: str,
@@ -1191,36 +1282,79 @@ async def save_violation_to_firebase(
     over_count: int,
     frame: np.ndarray,
     detections: List[dict],
-    plates: List[dict]
+    plates: List[dict],
+    violator_bbox: Optional[List[int]] = None,
 ):
     """Save parking violation with evidence to Firebase"""
     try:
-        # ✅ DRAW RED MARKERS ON DETECTED VEHICLES
+        captured_at = datetime.now()
+
+        # Draw vehicle markers; highlight only overflow vehicles in red.
         evidence_frame = frame.copy()
-        
-        # Draw red bounding boxes on all detected vehicles
+
+        normalized_detections: List[dict] = []
         for det in detections:
-            x1, y1, x2, y2 = det['bbox']
-            confidence = det['confidence']
-            vehicle_class = det['class']
-            
-            # Red box for vehicles
-            cv2.rectangle(evidence_frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
-            
-            # Red label with vehicle info
-            label = f"{vehicle_class.upper()} {confidence:.0%}"
+            bbox = det.get("bbox") or [0, 0, 0, 0]
+            if len(bbox) != 4:
+                continue
+
+            x1, y1, x2, y2 = map(int, bbox)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            confidence = float(det.get("confidence", 0.0))
+            vehicle_class = str(det.get("type") or det.get("class") or "car")
+
+            normalized_detections.append({
+                "bbox": [x1, y1, x2, y2],
+                "confidence": confidence,
+                "type": vehicle_class
+            })
+
+        red_indexes = set()
+        if violator_bbox and len(violator_bbox) == 4 and normalized_detections:
+            best_idx = -1
+            best_score = 0.0
+            for i, det in enumerate(normalized_detections):
+                iou = parking_ai._box_iou(det["bbox"], violator_bbox)
+                overlap_min = parking_ai._box_overlap_min_ratio(det["bbox"], violator_bbox)
+                score = max(iou, overlap_min)
+                if score > best_score:
+                    best_score = score
+                    best_idx = i
+            if best_idx >= 0:
+                red_indexes.add(best_idx)
+
+        # Fallback: if we couldn't match a violator box, use strongest overflow detections.
+        if not red_indexes:
+            extra_to_mark = max(0, min(over_count, len(normalized_detections)))
+            ranked_indexes = sorted(
+                range(len(normalized_detections)),
+                key=lambda i: normalized_detections[i]["confidence"],
+                reverse=True
+            )
+            red_indexes = set(ranked_indexes[:extra_to_mark])
+
+        for idx, det in enumerate(normalized_detections):
+            x1, y1, x2, y2 = det["bbox"]
+            confidence = det["confidence"]
+            vehicle_class = str(det["type"])
+            is_extra = idx in red_indexes
+            box_color = (0, 0, 255) if is_extra else (0, 255, 0)
+
+            cv2.rectangle(evidence_frame, (x1, y1), (x2, y2), box_color, 3)
+
+            label_prefix = "EXTRA " if is_extra else ""
+            label = f"{label_prefix}{vehicle_class.upper()} {confidence:.0%}"
             label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-            
-            # Red background for label
+
             cv2.rectangle(
                 evidence_frame,
                 (x1, y1 - label_size[1] - 10),
                 (x1 + label_size[0] + 10, y1),
-                (0, 0, 255),
+                box_color,
                 -1
             )
-            
-            # White text
+
             cv2.putText(
                 evidence_frame,
                 label,
@@ -1230,11 +1364,10 @@ async def save_violation_to_firebase(
                 (255, 255, 255),
                 2
             )
-            
-            # Add red marker dot on center of vehicle
+
             center_x = (x1 + x2) // 2
             center_y = (y1 + y2) // 2
-            cv2.circle(evidence_frame, (center_x, center_y), 8, (0, 0, 255), -1)
+            cv2.circle(evidence_frame, (center_x, center_y), 8, box_color, -1)
             cv2.circle(evidence_frame, (center_x, center_y), 12, (255, 255, 255), 2)
         
         # Add violation header overlay
@@ -1248,14 +1381,14 @@ async def save_violation_to_firebase(
             evidence_frame,
             violation_text,
             (20, 40),
-            cv2.FONT_HERSHEY_BOLD,
+            cv2.FONT_HERSHEY_DUPLEX,
             1.2,
             (0, 0, 255),
             3
         )
         
         # Timestamp
-        timestamp_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        timestamp_text = captured_at.strftime("%Y-%m-%d %H:%M:%S")
         cv2.putText(
             evidence_frame,
             timestamp_text,
@@ -1266,9 +1399,18 @@ async def save_violation_to_firebase(
             2
         )
         
-        # Encode marked frame as base64 for storage
+        # Encode marked frame and upload to Firebase Storage.
         _, buffer = cv2.imencode('.jpg', evidence_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        frame_base64 = base64.b64encode(buffer).decode('utf-8')
+        image_bytes = buffer.tobytes()
+        storage_info = await upload_violation_image_to_storage(
+            image_bytes=image_bytes,
+            camera_id=camera_id,
+            target_id=target_id,
+            captured_at=captured_at,
+        )
+        frame_base64 = base64.b64encode(image_bytes).decode('utf-8')
+        if not storage_info:
+            print("⚠️ Storage upload failed; saving violation with inline evidence_image fallback.")
         
         # Build violation document
         violation_data = {
@@ -1280,15 +1422,19 @@ async def save_violation_to_firebase(
                 "vehicle_count": {"integerValue": str(vehicle_count)},
                 "total_slots": {"integerValue": str(total_slots)},
                 "over_count": {"integerValue": str(over_count)},
-                "timestamp": {"stringValue": datetime.now().isoformat()},
-                "date": {"stringValue": datetime.now().strftime("%Y-%m-%d")},
-                "time": {"stringValue": datetime.now().strftime("%H:%M:%S")},
+                "timestamp": {"stringValue": captured_at.isoformat()},
+                "date": {"stringValue": captured_at.strftime("%Y-%m-%d")},
+                "time": {"stringValue": captured_at.strftime("%H:%M:%S")},
                 "status": {"stringValue": "pending"},  # pending, reviewed, resolved
-                "evidence_image": {"stringValue": f"data:image/jpeg;base64,{frame_base64}"},
+                "evidence_image": {"stringValue": storage_info["download_url"] if storage_info else f"data:image/jpeg;base64,{frame_base64}"},
+                "evidence_image_source": {"stringValue": "firebase_storage" if storage_info else "inline_base64_fallback"},
+                "evidence_storage_bucket": {"stringValue": storage_info["bucket"] if storage_info else ""},
+                "evidence_storage_path": {"stringValue": storage_info["path"] if storage_info else ""},
                 "vehicle_details": {"stringValue": json.dumps([{
-                    "type": d.get("type", "car"),
-                    "confidence": round(d.get("confidence", 0) * 100, 1)
-                } for d in detections[:10]])},  # First 10 vehicles
+                    "type": d["type"],
+                    "confidence": round(d["confidence"] * 100, 1),
+                    "is_extra": idx in red_indexes
+                } for idx, d in enumerate(normalized_detections[:10])])},  # First 10 vehicles
                 "detected_plates": {"stringValue": json.dumps([{
                     "plate_number": p.get("plate_number", ""),
                     "confidence": round(p.get("confidence", 0) * 100, 1),
@@ -1320,6 +1466,85 @@ async def save_violation_to_firebase(
         import traceback
         traceback.print_exc()
         return False
+
+
+async def upload_violation_image_to_storage(
+    image_bytes: bytes,
+    camera_id: str,
+    target_id: str,
+    captured_at: datetime,
+) -> Optional[dict]:
+    """Upload violation evidence image to Firebase Storage and return metadata."""
+    if not image_bytes:
+        return None
+
+    # Match storage rules path shape: /violations/{violationId} (single path segment).
+    object_path = f"violations/{target_id}_{camera_id}_{int(captured_at.timestamp() * 1000)}.jpg"
+
+    configured_bucket = (FIREBASE_CONFIG.get("storageBucket") or "").strip()
+    env_bucket = os.getenv("FIREBASE_STORAGE_BUCKET", "").strip()
+    candidate_buckets = []
+    for b in [
+        env_bucket,
+        configured_bucket,
+        f"{FIREBASE_CONFIG['projectId']}.firebasestorage.app",
+        f"{FIREBASE_CONFIG['projectId']}.appspot.com",
+    ]:
+        if b and b not in candidate_buckets:
+            candidate_buckets.append(b)
+
+    auth_token = os.getenv("FIREBASE_STORAGE_AUTH_TOKEN", "").strip()
+    headers = {"Content-Type": "image/jpeg"}
+    if auth_token:
+        headers["Authorization"] = f"Firebase {auth_token}"
+
+    last_error = ""
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for bucket in candidate_buckets:
+                upload_url = (
+                    f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o"
+                    f"?uploadType=media&name={quote(object_path, safe='')}"
+                )
+                response = await client.post(upload_url, content=image_bytes, headers=headers)
+
+                if response.status_code in [200, 201]:
+                    payload = response.json()
+                    stored_name = payload.get("name", object_path)
+                    token = payload.get("downloadTokens", "")
+                    encoded_name = quote(stored_name, safe="")
+                    if token:
+                        download_url = (
+                            f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o/{encoded_name}"
+                            f"?alt=media&token={token}"
+                        )
+                    else:
+                        download_url = (
+                            f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o/{encoded_name}?alt=media"
+                        )
+
+                    print(f"✅ Violation image uploaded to Storage: {bucket}/{stored_name}")
+                    return {"bucket": bucket, "path": stored_name, "download_url": download_url}
+
+                # Try next bucket only for bucket-not-found.
+                if response.status_code == 404:
+                    last_error = f"{bucket}: {response.text[:200]}"
+                    continue
+
+                if response.status_code in [401, 403]:
+                    print("❌ Storage auth denied. Set FIREBASE_STORAGE_AUTH_TOKEN or relax storage rules.")
+                    print(f"   Bucket: {bucket}, Status: {response.status_code}, Error: {response.text[:300]}")
+                    return None
+
+                last_error = f"{bucket}: {response.status_code} {response.text[:300]}"
+
+        print("❌ Failed to upload violation image to Storage for all buckets.")
+        if last_error:
+            print(f"   Last error: {last_error}")
+        return None
+    except Exception as e:
+        print(f"❌ Storage upload error: {e}")
+        return None
 
 
 # ==================== FIREBASE HELPERS ====================
