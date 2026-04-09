@@ -23,19 +23,19 @@ warmup_epochs: 2.0    # Short warmup for fine-tuning
 warmup_momentum: 0.8  # Standard warmup momentum
 warmup_bias_lr: 0.01  # Lower warmup bias lr
 
-# Data Augmentation - Minimal for fine-tuning
+# Data Augmentation - Fine-tuning for any-angle camera views
 hsv_h: 0.01       # Minimal hue variation
 hsv_s: 0.5        # Moderate saturation
 hsv_v: 0.3        # Moderate value variation
-degrees: 0.0      # No rotation to preserve learned features
-translate: 0.05   # Minimal translation
-scale: 0.3        # Minimal scale variation
-shear: 0.0        # No shear
-perspective: 0.0  # No perspective change
-flipud: 0.0       # No vertical flip
-fliplr: 0.3       # Reduced horizontal flip
+degrees: 12.0     # Rotation for camera tilt robustness
+translate: 0.1    # More translation for framing variance
+scale: 0.45       # Better near/far robustness
+shear: 2.0        # Mild shear for oblique views
+perspective: 0.0005  # Mild perspective distortion
+flipud: 0.1       # Small vertical flip probability
+fliplr: 0.5       # Horizontal flip
 mosaic: 0.5       # Reduced mosaic for stability
-mixup: 0.0        # No mixup for fine-tuning
+mixup: 0.05       # Light mixup for occlusion robustness
 copy_paste: 0.0   # No copy-paste for fine-tuning
 
 # Model Architecture

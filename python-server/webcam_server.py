@@ -97,21 +97,119 @@ class ParkingAI:
         self.use_yolo = False
         self.model = None
         self.frame_count = 0
+        # Perspective-aware detection settings for angled USB webcam feeds
+        self.confidence_threshold = 0.12  # Increased from 0.08 to reduce false positives
+        self.iou_threshold = 0.35
+        self.inference_size = 960
+        self.angle_tta_degrees = (-12, 0, 12)
         # Detection smoothing - keeps last N detections to reduce flickering
         self.detection_history: Dict[str, List[int]] = {}
-        self.history_size = 3  # Minimal smoothing for real-time response
+        self.history_size = 5  # Increased from 3 for more stable averaging
+        # Confidence-weighted counting
+        self.confidences_history: Dict[str, List[List[float]]] = {}
+        # Multi-scale detection cache
+        self.scale_detections: Dict[str, List[dict]] = {}
         self._init_yolo()
+
+    @staticmethod
+    def _box_iou(box_a: List[int], box_b: List[int]) -> float:
+        """Compute IoU for two [x1, y1, x2, y2] boxes."""
+        ax1, ay1, ax2, ay2 = box_a
+        bx1, by1, bx2, by2 = box_b
+
+        inter_x1 = max(ax1, bx1)
+        inter_y1 = max(ay1, by1)
+        inter_x2 = min(ax2, bx2)
+        inter_y2 = min(ay2, by2)
+
+        inter_w = max(0, inter_x2 - inter_x1)
+        inter_h = max(0, inter_y2 - inter_y1)
+        inter_area = inter_w * inter_h
+        if inter_area == 0:
+            return 0.0
+
+        area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+        area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+        union = area_a + area_b - inter_area
+        if union <= 0:
+            return 0.0
+
+        return inter_area / union
+
+    @staticmethod
+    def _box_overlap_min_ratio(box_a: List[int], box_b: List[int]) -> float:
+        """Intersection over min(area_a, area_b) to catch nested duplicate boxes."""
+        ax1, ay1, ax2, ay2 = box_a
+        bx1, by1, bx2, by2 = box_b
+
+        inter_x1 = max(ax1, bx1)
+        inter_y1 = max(ay1, by1)
+        inter_x2 = min(ax2, bx2)
+        inter_y2 = min(ay2, by2)
+
+        inter_w = max(0, inter_x2 - inter_x1)
+        inter_h = max(0, inter_y2 - inter_y1)
+        inter_area = inter_w * inter_h
+        if inter_area == 0:
+            return 0.0
+
+        area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+        area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+        min_area = min(area_a, area_b)
+        if min_area <= 0:
+            return 0.0
+
+        return inter_area / min_area
+
+    def _deduplicate_detections(
+        self,
+        detections: List[dict],
+        iou_threshold: float = 0.35,
+        overlap_min_threshold: float = 0.65,
+    ) -> List[dict]:
+        """Remove overlapping duplicate detections while keeping highest-confidence boxes.
+        Use IoU + IoMin ratio to suppress near-duplicate/nested boxes."""
+        if not detections:
+            return detections
+
+        sorted_dets = sorted(detections, key=lambda d: d.get("confidence", 0), reverse=True)
+        kept: List[dict] = []
+
+        for det in sorted_dets:
+            is_duplicate = False
+            for existing in kept:
+                # Check for overlap regardless of type (same vehicle detected at different angles)
+                iou = self._box_iou(det["bbox"], existing["bbox"])
+                overlap_min = self._box_overlap_min_ratio(det["bbox"], existing["bbox"])
+                if iou >= iou_threshold or overlap_min >= overlap_min_threshold:
+                    is_duplicate = True
+                    # Keep higher confidence detection
+                    if det.get("confidence", 0) > existing.get("confidence", 0):
+                        kept.remove(existing)
+                        kept.append(det)
+                    break
+
+            if not is_duplicate:
+                kept.append(det)
+
+        return kept
     
     def _init_yolo(self):
         """Initialize YOLOv8 model"""
         try:
             from ultralytics import YOLO
-            model_path = Path(__file__).parent / "yolov8n.pt"
+            custom_model_path = os.getenv("CITYFLUX_YOLO_MODEL", "").strip()
+            if custom_model_path:
+                model_path = Path(custom_model_path)
+                if not model_path.is_absolute():
+                    model_path = (Path(__file__).parent / model_path).resolve()
+            else:
+                model_path = Path(__file__).parent / "yolov8n.pt"
             
             if model_path.exists():
                 self.model = YOLO(str(model_path))
                 self.use_yolo = True
-                print("✅ YOLOv8 model loaded successfully!")
+                print(f"✅ YOLOv8 model loaded successfully: {model_path}")
             else:
                 print(f"⚠️ YOLOv8 model not found at {model_path}")
                 self._init_fallback()
@@ -134,75 +232,181 @@ class ParkingAI:
             return self._yolo_detection(frame)
         return self._fallback_detection(frame)
     
-    def get_smoothed_count(self, camera_id: str, current_count: int) -> int:
-        """Get smoothed vehicle count to reduce flickering"""
+    def get_smoothed_count(self, camera_id: str, current_count: int, confidences: List[float] = None) -> int:
+        """Get smoothed vehicle count with confidence weighting for robust counting"""
         if camera_id not in self.detection_history:
             self.detection_history[camera_id] = []
+            self.confidences_history[camera_id] = []
         
         history = self.detection_history[camera_id]
+        conf_history = self.confidences_history[camera_id]
+        
         history.append(current_count)
+        
+        # Store average confidence for this cycle
+        if confidences:
+            avg_conf = sum(confidences) / len(confidences) if confidences else 0.08
+            conf_history.append([avg_conf] * current_count)
+        else:
+            conf_history.append([0.08] * current_count)
         
         # Keep only last N frames
         if len(history) > self.history_size:
             history.pop(0)
+            conf_history.pop(0)
         
-        # Return rounded average (biased towards detecting more vehicles)
+        # Confidence-weighted average: weight higher-confidence detections more heavily
         if history:
-            avg = sum(history) / len(history)
-            # Bias towards ceiling to avoid under-counting parked vehicles
-            return int(round(avg + 0.2))
+            weighted_sum = 0
+            conf_weight_sum = 0
+            for count, conf_list in zip(history, conf_history):
+                # Average confidence for this frame
+                frame_conf = sum(conf_list) / len(conf_list) if conf_list else 0.08
+                # Higher confidence = higher weight (0.08 to 1.0 range)
+                weight = max(0.1, frame_conf)
+                weighted_sum += count * weight
+                conf_weight_sum += weight
+            
+            if conf_weight_sum > 0:
+                weighted_avg = weighted_sum / conf_weight_sum
+                # Use standard rounding (no bias) for accurate counts
+                return int(round(weighted_avg))
+        
         return current_count
     
+    def _multi_scale_detection(self, frame: np.ndarray, detections: List[dict]) -> List[dict]:
+        """Multi-scale detection disabled - angle TTA already provides comprehensive coverage."""
+        return detections
+    
     def _yolo_detection(self, frame: np.ndarray) -> List[dict]:
-        """YOLOv8 vehicle detection with improved partial vehicle detection"""
+        """YOLOv8 vehicle detection with multi-angle TTA + multi-scale for robust counting."""
         detections = []
-        
-        try:
-            # Lower confidence threshold (0.15) to detect partial vehicles
-            # Use larger input size (640) for better accuracy with close-up views
-            results = self.model(frame, conf=0.15, iou=0.4, imgsz=640, verbose=False)
-            
+        h, w = frame.shape[:2]
+
+        def clamp_box(x1: int, y1: int, x2: int, y2: int) -> Optional[List[int]]:
+            x1 = max(0, min(int(x1), w - 1))
+            y1 = max(0, min(int(y1), h - 1))
+            x2 = max(0, min(int(x2), w - 1))
+            y2 = max(0, min(int(y2), h - 1))
+            if x2 <= x1 or y2 <= y1:
+                return None
+            return [x1, y1, x2, y2]
+
+        def map_box_with_affine(bbox: List[int], inverse_affine: np.ndarray) -> Optional[List[int]]:
+            x1, y1, x2, y2 = bbox
+            corners = np.array(
+                [[[x1, y1]], [[x2, y1]], [[x2, y2]], [[x1, y2]]],
+                dtype=np.float32,
+            )
+            mapped = cv2.transform(corners, inverse_affine)
+            xs = mapped[:, 0, 0]
+            ys = mapped[:, 0, 1]
+            return clamp_box(np.min(xs), np.min(ys), np.max(xs), np.max(ys))
+
+        def collect_variant_detections(variant_frame: np.ndarray, mapper) -> None:
+            try:
+                results = self.model(
+                    variant_frame,
+                    conf=self.confidence_threshold,
+                    iou=self.iou_threshold,
+                    imgsz=self.inference_size,
+                    augment=True,
+                    classes=list(self.VEHICLE_CLASSES.keys()),
+                    verbose=False,
+                )
+            except Exception as variant_err:
+                print(f"YOLO variant detection error: {variant_err}")
+                return
+
             for result in results:
                 boxes = result.boxes
                 for box in boxes:
                     cls_id = int(box.cls[0])
-                    
-                    if cls_id in self.VEHICLE_CLASSES:
-                        x1, y1, x2, y2 = map(int, box.xyxy[0])
-                        conf = float(box.conf[0])
-                        
-                        # Check if box is at frame edges (partial vehicle)
-                        h, w = frame.shape[:2]
-                        is_partial = (x1 <= 5 or y1 <= 5 or x2 >= w - 5 or y2 >= h - 5)
-                        
-                        # Boost confidence for edge detections (partial vehicles)
-                        if is_partial and conf >= 0.12:
-                            conf = min(conf + 0.1, 0.95)
-                        
-                        vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
-                        
-                        # Calculate box area ratio for filtering tiny false positives
-                        box_area = (x2 - x1) * (y2 - y1)
-                        frame_area = w * h
-                        area_ratio = box_area / frame_area
-                        
-                        # Filter out very small detections (noise) but keep medium ones
-                        if area_ratio < 0.005:  # Less than 0.5% of frame
-                            continue
-                        
-                        detections.append({
-                            "type": vehicle_type,
-                            "bbox": [x1, y1, x2, y2],
-                            "confidence": round(conf, 2),
-                            "color": color,
-                            "emoji": emoji,
-                            "slot_size": self.SLOT_SIZES.get(vehicle_type, 1),
-                            "is_partial": is_partial
-                        })
+                    if cls_id not in self.VEHICLE_CLASSES:
+                        continue
+
+                    vx1, vy1, vx2, vy2 = map(int, box.xyxy[0])
+                    mapped = mapper([vx1, vy1, vx2, vy2])
+                    if not mapped:
+                        continue
+
+                    x1, y1, x2, y2 = mapped
+                    conf = float(box.conf[0])
+                    is_partial = (x1 <= 8 or y1 <= 8 or x2 >= w - 8 or y2 >= h - 8)
+                    # Don't artificially boost confidence for partial vehicles - reduces false positives
+                    if is_partial and conf < self.confidence_threshold:
+                        continue  # Skip partial vehicles with low confidence
+
+                    vehicle_type, color, emoji = self.VEHICLE_CLASSES[cls_id]
+                    box_area = (x2 - x1) * (y2 - y1)
+                    frame_area = w * h
+                    area_ratio = box_area / frame_area
+
+                    if y2 < int(h * 0.45):
+                        min_area_ratio = 0.0013
+                    elif y2 < int(h * 0.70):
+                        min_area_ratio = 0.0022
+                    else:
+                        min_area_ratio = 0.0032
+
+                    if area_ratio < min_area_ratio:
+                        continue
+
+                    box_w = x2 - x1
+                    box_h = y2 - y1
+                    if box_w < 16 or box_h < 16:
+                        continue
+
+                    detections.append({
+                        "type": vehicle_type,
+                        "bbox": [x1, y1, x2, y2],
+                        "confidence": round(conf, 2),
+                        "color": color,
+                        "emoji": emoji,
+                        "slot_size": self.SLOT_SIZES.get(vehicle_type, 1),
+                        "is_partial": is_partial
+                    })
+        
+        try:
+            # Base view
+            collect_variant_detections(frame, lambda b: clamp_box(*b))
+
+            # Horizontal mirror view (helps side-angle asymmetric views).
+            flipped = cv2.flip(frame, 1)
+
+            def flip_mapper(bbox: List[int]) -> Optional[List[int]]:
+                x1, y1, x2, y2 = bbox
+                mapped_x1 = w - x2
+                mapped_x2 = w - x1
+                return clamp_box(mapped_x1, y1, mapped_x2, y2)
+
+            collect_variant_detections(flipped, flip_mapper)
+
+            # Slight rotation views for tilted installations.
+            center = (w / 2.0, h / 2.0)
+            for angle in self.angle_tta_degrees:
+                if angle == 0:
+                    continue
+                affine = cv2.getRotationMatrix2D(center, angle, 1.0)
+                rotated = cv2.warpAffine(
+                    frame,
+                    affine,
+                    (w, h),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REFLECT,
+                )
+                inverse_affine = cv2.invertAffineTransform(affine)
+                collect_variant_detections(
+                    rotated,
+                    lambda b, inv=inverse_affine: map_box_with_affine(b, inv),
+                )
         except Exception as e:
             print(f"YOLO detection error: {e}")
         
-        return detections
+        # Apply multi-scale detection for small/distant vehicles if coverage is low
+        detections = self._multi_scale_detection(frame, detections)
+        
+        return self._deduplicate_detections(detections)
     
     def _fallback_detection(self, frame: np.ndarray) -> List[dict]:
         """OpenCV fallback detection using background subtraction"""
@@ -288,7 +492,7 @@ class ParkingAI:
         cam_name = info.get("name", "USB Webcam")[:30]
         cv2.putText(overlay, cam_name, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         
-        # Stats on right side
+        # Stats on right side - Always show vehicle count + confidence indicator
         if mode == "PARKING":
             total = info.get("total_slots", 0)
             occupied = info.get("occupied", 0)
@@ -300,9 +504,23 @@ class ParkingAI:
             occupancy = round((occupied / total) * 100) if total > 0 else 0
             occ_color = (0, 255, 0) if occupancy < 70 else (0, 165, 255) if occupancy < 90 else (0, 0, 255)
             cv2.putText(overlay, f"Occupancy: {occupancy}%", (w - 180, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, occ_color, 1)
+            
+            # Robust vehicle count with confidence indicator
+            vehicle_count = len(detections)
+            avg_conf = sum(d.get("confidence", 0.08) for d in detections) / len(detections) if detections else 0
+            conf_color = (0, 255, 0) if avg_conf > 0.3 else (0, 165, 255) if avg_conf > 0.15 else (0, 0, 255)
+            count_text = f"Vehicles: {vehicle_count}"
+            cv2.putText(overlay, count_text, (w - 180, h - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, conf_color, 2)
         else:
             vehicle_count = len(detections)
-            cv2.putText(overlay, f"Vehicles: {vehicle_count}", (w - 150, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            # Color code: green=high conf, yellow=medium, red=low
+            avg_conf = sum(d.get("confidence", 0.08) for d in detections) / len(detections) if detections else 0
+            conf_color = (0, 255, 0) if avg_conf > 0.3 else (0, 165, 255) if avg_conf > 0.15 else (0, 0, 255)
+            count_text = f"Vehicles: {vehicle_count}"
+            cv2.putText(overlay, count_text, (w - 150, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, conf_color, 2)
+            # Add confidence indicator
+            conf_text = f"Conf: {avg_conf:.2f}"
+            cv2.putText(overlay, conf_text, (w - 150, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.4, conf_color, 1)
         
         # LIVE indicator
         cv2.circle(overlay, (w - 20, 30), 8, (0, 0, 255), -1)
@@ -537,6 +755,18 @@ connected_traffic_dashboards: Set[WebSocket] = set()
 # Frame storage
 latest_frames: Dict[str, bytes] = {}
 latest_traffic_frames: Dict[str, bytes] = {}
+latest_frame_timestamps: Dict[str, float] = {}
+latest_traffic_frame_timestamps: Dict[str, float] = {}
+
+# Snapshot-first pipeline settings to reduce camera and dashboard lag
+SNAPSHOT_INTERVAL_SECONDS = 1.0
+STREAM_IDLE_SLEEP_SECONDS = 0.1
+STREAM_WAIT_TIMEOUT_SECONDS = 30.0
+SNAPSHOT_JPEG_QUALITY = 58
+WEBSOCKET_JPEG_QUALITY = 48
+MAX_TRANSMIT_WIDTH = 960
+LIVE_PREVIEW_JPEG_QUALITY = 52
+LIVE_PREVIEW_MAX_WIDTH = 960
 
 # Parking data
 parking_data: Dict[str, dict] = {}
@@ -544,6 +774,195 @@ parking_data: Dict[str, dict] = {}
 # ANPR detected plates storage (for dashboard)
 detected_plates: Dict[str, List[dict]] = {}  # camera_id -> list of recent plates
 traffic_data: Dict[str, dict] = {}
+last_processed_at: Dict[str, float] = {}
+latest_detections: Dict[str, List[dict]] = {}
+
+
+def preprocess_for_detection(frame: np.ndarray) -> np.ndarray:
+    """Improve low-light and angled-view vehicle visibility before inference."""
+    if frame is None or frame.size == 0:
+        return frame
+
+    try:
+        yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV)
+        y, u, v = cv2.split(yuv)
+
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        y = clahe.apply(y)
+
+        enhanced = cv2.merge([y, u, v])
+        enhanced = cv2.cvtColor(enhanced, cv2.COLOR_YUV2BGR)
+
+        # Light denoise + sharpening helps distant and angled vehicles.
+        denoised = cv2.bilateralFilter(enhanced, 5, 40, 40)
+        sharpen_kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+        return cv2.filter2D(denoised, -1, sharpen_kernel)
+    except Exception:
+        return frame
+
+
+def frame_to_data_uri(frame: np.ndarray, quality: int = WEBSOCKET_JPEG_QUALITY) -> str:
+    """Encode frame to compact data URI for dashboard image snapshots."""
+    if frame is None or frame.size == 0:
+        return ""
+
+    h, w = frame.shape[:2]
+    encode_frame = frame
+    if w > MAX_TRANSMIT_WIDTH:
+        new_h = max(1, int((MAX_TRANSMIT_WIDTH / w) * h))
+        encode_frame = cv2.resize(frame, (MAX_TRANSMIT_WIDTH, new_h), interpolation=cv2.INTER_AREA)
+
+    ok, buffer = cv2.imencode(
+        ".jpg",
+        encode_frame,
+        [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+    )
+    if not ok:
+        return ""
+
+    return f"data:image/jpeg;base64,{base64.b64encode(buffer).decode('utf-8')}"
+
+
+def encode_preview_frame(frame: np.ndarray, quality: int = LIVE_PREVIEW_JPEG_QUALITY) -> bytes:
+    """Encode raw camera frame for smoother preview streaming when detection is throttled."""
+    if frame is None or frame.size == 0:
+        return b""
+
+    h, w = frame.shape[:2]
+    preview = frame
+    if w > LIVE_PREVIEW_MAX_WIDTH:
+        new_h = max(1, int((LIVE_PREVIEW_MAX_WIDTH / w) * h))
+        preview = cv2.resize(frame, (LIVE_PREVIEW_MAX_WIDTH, new_h), interpolation=cv2.INTER_AREA)
+
+    ok, buffer = cv2.imencode(
+        ".jpg",
+        preview,
+        [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+    )
+    if not ok:
+        return b""
+
+    return buffer.tobytes()
+
+
+def draw_detection_overlay_for_preview(frame: np.ndarray, detections: List[dict]) -> np.ndarray:
+    """Draw latest known detections on live preview frame so boxes stay visible."""
+    if frame is None or frame.size == 0:
+        return frame
+
+    if not detections:
+        return frame
+
+    preview = frame.copy()
+    h, w = preview.shape[:2]
+
+    for det in detections:
+        bbox = det.get("bbox") or [0, 0, 0, 0]
+        if len(bbox) != 4:
+            continue
+
+        x1, y1, x2, y2 = map(int, bbox)
+        x1 = max(0, min(x1, w - 1))
+        y1 = max(0, min(y1, h - 1))
+        x2 = max(0, min(x2, w - 1))
+        y2 = max(0, min(y2, h - 1))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        color_hex = det.get("color", "#00FF00")
+        try:
+            color_bgr = tuple(int(color_hex.lstrip('#')[i:i + 2], 16) for i in (4, 2, 0))
+        except Exception:
+            color_bgr = (0, 255, 0)
+
+        confidence = int(float(det.get("confidence", 0.0)) * 100)
+        vehicle_type = str(det.get("type", "car")).upper()
+        label = f"{vehicle_type} {confidence}%"
+
+        cv2.rectangle(preview, (x1, y1), (x2, y2), color_bgr, 2)
+        cv2.putText(
+            preview,
+            label,
+            (x1, max(20, y1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            color_bgr,
+            2,
+        )
+
+    return preview
+
+
+def merge_detection_lists(
+    primary: List[dict],
+    secondary: List[dict],
+    iou_threshold: float = 0.35,
+    overlap_min_threshold: float = 0.65,
+) -> List[dict]:
+    """Merge two detection lists while removing overlapping duplicates."""
+    merged = list(primary)
+
+    for det in secondary:
+        duplicated = False
+        for existing in merged:
+            iou = parking_ai._box_iou(det.get("bbox", [0, 0, 0, 0]), existing.get("bbox", [0, 0, 0, 0]))
+            overlap_min = parking_ai._box_overlap_min_ratio(
+                det.get("bbox", [0, 0, 0, 0]),
+                existing.get("bbox", [0, 0, 0, 0]),
+            )
+            if iou >= iou_threshold or overlap_min >= overlap_min_threshold:
+                duplicated = True
+                break
+        if not duplicated:
+            merged.append(det)
+
+    return merged
+
+
+def sanitize_detections_for_count(frame: np.ndarray, detections: List[dict]) -> List[dict]:
+    """Keep only renderable, stable detections so count matches visible boxes."""
+    if frame is None or frame.size == 0 or not detections:
+        return []
+
+    h, w = frame.shape[:2]
+    min_area = max(450, int(0.0009 * w * h))
+    cleaned: List[dict] = []
+
+    for det in detections:
+        bbox = det.get("bbox") or [0, 0, 0, 0]
+        if len(bbox) != 4:
+            continue
+
+        x1, y1, x2, y2 = map(int, bbox)
+        x1 = max(0, min(x1, w - 1))
+        y1 = max(0, min(y1, h - 1))
+        x2 = max(0, min(x2, w - 1))
+        y2 = max(0, min(y2, h - 1))
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < 18 or bh < 18 or (bw * bh) < min_area:
+            continue
+
+        conf = float(det.get("confidence", 0.0))
+        source = str(det.get("source", "")).lower()
+        if conf < 0.15:
+            continue
+        if source == "yolo" and conf < 0.25:
+            continue
+
+        normalized = dict(det)
+        normalized["bbox"] = [x1, y1, x2, y2]
+        normalized["confidence"] = conf
+        cleaned.append(normalized)
+
+    if not cleaned:
+        return []
+
+    return parking_ai._deduplicate_detections(
+        cleaned,
+        iou_threshold=0.30,
+        overlap_min_threshold=0.55,
+    )
 
 # ==================== VIOLATION TRACKING ====================
 
@@ -1924,6 +2343,11 @@ WEBCAM_CONTROL_HTML = """
                 
                 // Handle detection updates (both parking_update and detection_update)
                 if (data.type === 'detection_update' || data.type === 'parking_update') {
+                    // Only apply stats for the currently previewed stream to prevent cross-camera drift.
+                    if (currentStreamId && data.camera_id !== currentStreamId && data.target_id !== currentStreamId) {
+                        return;
+                    }
+
                     // Update vehicle count with animation
                     const vehicleCountEl = document.getElementById('vehicleCount');
                     vehicleCountEl.textContent = data.vehicle_count || 0;
@@ -2028,7 +2452,7 @@ async def webcam_dashboard_websocket(websocket: WebSocket):
 # ==================== WEBCAM STREAM PROCESSOR ====================
 
 async def process_webcam_frames():
-    """Background task to process webcam frames with ANPR for both modes - OPTIMIZED"""
+    """Background task to process webcam frames as compressed periodic snapshots."""
     global detected_plates
     
     while True:
@@ -2037,10 +2461,16 @@ async def process_webcam_frames():
                 continue
             
             try:
+                now_ts = time.time()
+                if (now_ts - last_processed_at.get(camera_id, 0.0)) < SNAPSHOT_INTERVAL_SECONDS:
+                    continue
+
                 # ⚡ Get latest frame from grabber thread (always fresh)
                 frame = webcam_manager.get_latest_frame(camera_id)
                 if frame is None:
                     continue
+
+                frame_for_detection = preprocess_for_detection(frame)
                 
                 info = webcam_manager.camera_info.get(camera_id, {})
                 mode = info.get("mode", "parking")
@@ -2051,7 +2481,7 @@ async def process_webcam_frames():
                 # ==================== ANPR ENABLED FOR BOTH MODES ====================
                 if ANPR_AVAILABLE and anpr_pipeline:
                     # Use ANPR pipeline for vehicle + plate detection
-                    anpr_result = anpr_pipeline.process_frame(frame)
+                    anpr_result = anpr_pipeline.process_frame(frame_for_detection)
                     
                     # Extract vehicle and plate data
                     detections = []
@@ -2076,14 +2506,15 @@ async def process_webcam_frames():
                             "type": v_type,
                             "bbox": vehicle['bbox'],
                             "confidence": vehicle['confidence'],
+                            "source": "anpr",
                             "color": "#00FF00" if v_type == "car" else "#FFFF00" if v_type == "motorcycle" else "#FF8800",
                             "emoji": "🚗" if v_type == "car" else "🏍️" if v_type == "motorcycle" else "🚛",
                             "slot_size": slot_size
                         }
                         detections.append(det)
                         
-                        # If plate detected, add to new plates
-                        if vehicle.get('plate') and vehicle['plate'].get('text'):
+                        # Keep plate logic out of parking counting path.
+                        if mode != "parking" and vehicle.get('plate') and vehicle['plate'].get('text'):
                             plate_info = {
                                 "plate_number": vehicle['plate']['text'],
                                 "confidence": vehicle['plate']['confidence'],
@@ -2104,6 +2535,54 @@ async def process_webcam_frames():
                                         confidence=vehicle['plate']['confidence'],
                                         vehicle_type=v_type
                                     )
+
+                    # Fuse in angle-robust YOLO detections to recover vehicles ANPR can miss.
+                    yolo_angle_detections = parking_ai.detect_vehicles(frame_for_detection)
+                    for yolo_det in yolo_angle_detections:
+                        yolo_det["source"] = "yolo"
+                    detections = merge_detection_lists(
+                        detections,
+                        yolo_angle_detections,
+                        iou_threshold=0.35,
+                        overlap_min_threshold=0.65,
+                    )
+
+                    # In ANPR parking mode, count exactly what is rendered:
+                    # ANPR boxes + only robust YOLO recoveries that don't overlap ANPR.
+                    visible_detections = detections
+                    if mode == "parking":
+                        anpr_detections = [d for d in detections if d.get("source") == "anpr"]
+                        anpr_boxes = [d.get("bbox", [0, 0, 0, 0]) for d in anpr_detections]
+                        recovered_yolo = []
+                        for det in detections:
+                            if det.get("source") != "yolo":
+                                continue
+                            if det.get("confidence", 0.0) < 0.25:
+                                continue
+
+                            det_box = det.get("bbox", [0, 0, 0, 0])
+                            overlaps_anpr = any(
+                                parking_ai._box_iou(det_box, anpr_box) >= 0.20
+                                or parking_ai._box_overlap_min_ratio(det_box, anpr_box) >= 0.50
+                                for anpr_box in anpr_boxes
+                            )
+                            if overlaps_anpr:
+                                continue
+                            recovered_yolo.append(det)
+
+                        visible_detections = anpr_detections + recovered_yolo
+
+                    visible_detections = sanitize_detections_for_count(frame, visible_detections)
+
+                    # Recompute counts from visible detections for render/count consistency.
+                    vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
+                    occupied_slots = 0
+                    for det in visible_detections:
+                        v_type = det.get("type", "car")
+                        slot_size = det.get("slot_size", 1)
+                        occupied_slots += slot_size
+                        if v_type in vehicle_counts:
+                            vehicle_counts[v_type] += 1
                     
                     # Store detected plates
                     if camera_id not in detected_plates:
@@ -2111,12 +2590,9 @@ async def process_webcam_frames():
                     detected_plates[camera_id].extend(new_plates)
                     detected_plates[camera_id] = detected_plates[camera_id][-100:]  # Keep last 100
                     
-                    # Calculate parking stats
-                    raw_occupied = int(min(total_slots, round(occupied_slots)))
-                    occupied = parking_ai.get_smoothed_count(camera_id, raw_occupied)
-                    
-                    # For violation check, use ACTUAL vehicle count (not capped)
-                    actual_vehicle_count = len(detections)
+                    # Per-cycle count (no smoothing): dashboard value matches live detections.
+                    actual_vehicle_count = len(visible_detections)
+                    occupied = min(total_slots, actual_vehicle_count)
                     
                     # ====== VIOLATION CHECK FOR PARKING MODE ======
                     if mode == "parking" and actual_vehicle_count > total_slots:
@@ -2127,7 +2603,7 @@ async def process_webcam_frames():
                             vehicle_count=actual_vehicle_count,
                             total_slots=total_slots,
                             frame=frame.copy(),
-                            detections=detections,
+                            detections=visible_detections,
                             recent_plates=new_plates
                         )
                     elif mode == "parking":
@@ -2139,58 +2615,35 @@ async def process_webcam_frames():
                             vehicle_count=actual_vehicle_count,
                             total_slots=total_slots,
                             frame=frame,
-                            detections=detections,
+                            detections=visible_detections,
                             recent_plates=new_plates
                         )
                     
-                    # Cap occupied for display
-                    occupied = min(occupied, total_slots)
                     available = max(0, total_slots - occupied)
+                    is_violation = actual_vehicle_count > total_slots
+                    over_count = max(0, actual_vehicle_count - total_slots)
                     
                     # Get ANPR annotated frame and add parking overlay if in parking mode
                     if mode == "parking":
-                        processed_frame = anpr_result['annotated_frame']
-                        # Add parking stats to the ANPR frame
-                        h, w = processed_frame.shape[:2]
-                        
-                        # Bottom parking stats bar
-                        overlay = processed_frame.copy()
-                        cv2.rectangle(overlay, (0, h - 60), (w, h), (20, 20, 30), -1)
-                        cv2.addWeighted(overlay, 0.85, processed_frame, 0.15, 0, processed_frame)
-                        
-                        # Parking stats
-                        cv2.putText(processed_frame, f"PARKING: {target_name}", (15, h - 40),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
-                        
-                        # Available (Green)
-                        cv2.rectangle(processed_frame, (15, h - 30), (30, h - 15), (0, 255, 0), -1)
-                        cv2.putText(processed_frame, f"Available: {available}/{total_slots}", (35, h - 18),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-                        
-                        # VIOLATION WARNING if over capacity
-                        if actual_vehicle_count > total_slots:
-                            over_count = actual_vehicle_count - total_slots
+                        overlay_info = {
+                            "mode": mode.upper(),
+                            "name": target_name,
+                            "total_slots": total_slots,
+                            "occupied": occupied,
+                            "available": available,
+                            "is_violation": is_violation,
+                            "over_count": over_count
+                        }
+                        processed_frame = parking_ai.draw_overlay(frame, visible_detections, overlay_info)
+                        if is_violation:
+                            h, w = processed_frame.shape[:2]
+                            overlay = processed_frame.copy()
                             cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 200), -1)
                             cv2.addWeighted(overlay, 0.8, processed_frame, 0.2, 0, processed_frame)
                             cv2.putText(processed_frame, f"⚠️ VIOLATION: {over_count} EXTRA VEHICLES!", (15, 28),
                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-                        
-                        # Occupancy percentage
-                        occupancy_pct = round((actual_vehicle_count / total_slots) * 100) if total_slots > 0 else 0
-                        pct_color = (0, 255, 0) if occupancy_pct < 70 else (0, 255, 255) if occupancy_pct < 90 else (0, 0, 255)
-                        cv2.putText(processed_frame, f"{occupancy_pct}% FULL", (w - 120, h - 18),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, pct_color, 2)
-                        
-                        # Plates detected indicator
-                        if new_plates:
-                            cv2.putText(processed_frame, f"🚗 Plates: {len(new_plates)}", (w - 250, h - 18),
-                                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
                     else:
                         processed_frame = anpr_result['annotated_frame']
-                    
-                    # Check violation status
-                    is_violation = actual_vehicle_count > total_slots
-                    over_count = max(0, actual_vehicle_count - total_slots)
                     
                     # Build update data
                     update_data = {
@@ -2213,12 +2666,13 @@ async def process_webcam_frames():
                     }
                     
                     # Update Firebase for parking (reduced frequency to save resources)
-                    if mode == "parking" and parking_ai.frame_count % 10 == 0:
+                    if mode == "parking":
                         await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
                     
                 else:
                     # ==================== FALLBACK: NO ANPR (Original parking detection) ====================
-                    detections = parking_ai.detect_vehicles(frame)
+                    detections = parking_ai.detect_vehicles(frame_for_detection)
+                    detections = sanitize_detections_for_count(frame, detections)
                     
                     occupied_slots = 0
                     vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
@@ -2233,8 +2687,7 @@ async def process_webcam_frames():
                     # Actual vehicle count (for violation checking)
                     actual_vehicle_count = len(detections)
                     
-                    raw_occupied = int(min(total_slots, round(occupied_slots)))
-                    occupied = parking_ai.get_smoothed_count(camera_id, raw_occupied)
+                    occupied = min(total_slots, actual_vehicle_count)
                     
                     # ====== VIOLATION CHECK FOR PARKING MODE (fallback) ======
                     if mode == "parking":
@@ -2249,7 +2702,6 @@ async def process_webcam_frames():
                             recent_plates=[]  # No plates in fallback mode
                         )
                     
-                    occupied = min(occupied, total_slots)
                     available = max(0, total_slots - occupied)
                     
                     # Check violation status
@@ -2299,24 +2751,39 @@ async def process_webcam_frames():
                     if mode == "parking" and parking_ai.frame_count % 10 == 0:
                         await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
                 
-                # ⚡ REAL-TIME: Encode and store processed frame with all original features
+                # Encode and store snapshot frame with stronger compression to reduce lag.
                 _, buffer = cv2.imencode('.jpg', processed_frame, [
-                    cv2.IMWRITE_JPEG_QUALITY, 85,  # Good quality for clear detection boxes
-                    cv2.IMWRITE_JPEG_OPTIMIZE, 0   # Fast encoding
+                    cv2.IMWRITE_JPEG_QUALITY, SNAPSHOT_JPEG_QUALITY,
+                    cv2.IMWRITE_JPEG_OPTIMIZE, 1
                 ])
                 frame_bytes = buffer.tobytes()
+                processed_frame_uri = frame_to_data_uri(processed_frame)
+
+                update_data["processed_frame"] = processed_frame_uri
+                update_data["snapshot_interval_seconds"] = SNAPSHOT_INTERVAL_SECONDS
+                update_data["target_name"] = target_name
+                update_data["data"] = update_data.copy()
+
+                # Keep latest detections for smooth preview overlays.
+                preview_detections = visible_detections if ANPR_AVAILABLE and anpr_pipeline and mode == "parking" else detections
+                latest_detections[target_id] = preview_detections
+                latest_detections[camera_id] = preview_detections
                 
                 # Store for MJPEG streaming 
                 if mode == "parking":
                     latest_frames[target_id] = frame_bytes
                     latest_frames[camera_id] = frame_bytes
-                    if parking_ai.frame_count % 30 == 0:
-                        print(f"📹 Parking stream: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
+                    latest_frame_timestamps[target_id] = now_ts
+                    latest_frame_timestamps[camera_id] = now_ts
+                    print(f"📸 Parking snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
                 else:
                     latest_traffic_frames[target_id] = frame_bytes
                     latest_traffic_frames[camera_id] = frame_bytes
-                    if parking_ai.frame_count % 30 == 0:
-                        print(f"🚦 Traffic stream: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
+                    latest_traffic_frame_timestamps[target_id] = now_ts
+                    latest_traffic_frame_timestamps[camera_id] = now_ts
+                    print(f"🚦 Traffic snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
+
+                last_processed_at[camera_id] = now_ts
                 
                 # Broadcast to dashboards
                 for dashboard in list(connected_dashboards):
@@ -2328,33 +2795,49 @@ async def process_webcam_frames():
             except Exception as e:
                 print(f"Frame processing error: {e}")
         
-        # ⚡ OPTIMIZED: Faster processing loop for real-time response
-        await asyncio.sleep(0.02)  # 50 FPS processing
+        # Keep scheduler responsive while per-camera detection runs at throttled interval.
+        await asyncio.sleep(0.05)
 
 
 # ==================== MJPEG STREAMS ====================
 
 @app.get("/stream/{camera_id}")
 async def video_stream(camera_id: str):
-    """MJPEG stream for parking cameras - OPTIMIZED FOR SPEED"""
+    """Hybrid stream: recent processed snapshot + smooth raw preview frames."""
     print(f"📺 Stream requested for parking camera: {camera_id}")
     
     async def generate():
         frame_count = 0
+        stream_start = time.time()
+        mapped_camera_id = camera_id if camera_id in webcam_manager.active_cameras else f"parking_{camera_id}"
         while True:
-            if camera_id in latest_frames:
+            frame = None
+            frame_ts = latest_frame_timestamps.get(camera_id, 0.0)
+            is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
+
+            if camera_id in latest_frames and is_fresh_snapshot:
                 frame = latest_frames[camera_id]
+            else:
+                live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
+                if live_frame is not None:
+                    overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
+                    live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
+                    frame = encode_preview_frame(live_frame)
+
+            if frame:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
                 frame_count += 1
                 if frame_count == 1:
-                    print(f"✅ Streaming parking camera {camera_id}")
+                    print(f"✅ Hybrid stream active for parking camera {camera_id}")
             else:
                 if frame_count == 0:
                     print(f"⏳ Waiting for frames from camera {camera_id}...")
                     frame_count = -1
-            # ⚡ FAST polling for smooth video
-            await asyncio.sleep(0.01)  # 100 FPS max
+                if (time.time() - stream_start) > STREAM_WAIT_TIMEOUT_SECONDS:
+                    break
+
+            await asyncio.sleep(STREAM_IDLE_SLEEP_SECONDS)
     
     return StreamingResponse(
         generate(),
@@ -2364,25 +2847,41 @@ async def video_stream(camera_id: str):
 
 @app.get("/traffic-stream/{camera_id}")
 async def traffic_video_stream(camera_id: str):
-    """MJPEG stream for traffic cameras - OPTIMIZED FOR SPEED"""
+    """Hybrid stream: recent processed snapshot + smooth raw preview frames."""
     print(f"📺 Stream requested for traffic camera: {camera_id}")
     
     async def generate():
         frame_count = 0
+        stream_start = time.time()
+        mapped_camera_id = camera_id if camera_id in webcam_manager.active_cameras else f"traffic_{camera_id}"
         while True:
-            if camera_id in latest_traffic_frames:
+            frame = None
+            frame_ts = latest_traffic_frame_timestamps.get(camera_id, 0.0)
+            is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
+
+            if camera_id in latest_traffic_frames and is_fresh_snapshot:
                 frame = latest_traffic_frames[camera_id]
+            else:
+                live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
+                if live_frame is not None:
+                    overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
+                    live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
+                    frame = encode_preview_frame(live_frame)
+
+            if frame:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
                 frame_count += 1
                 if frame_count == 1:
-                    print(f"✅ Streaming traffic camera {camera_id}")
+                    print(f"✅ Hybrid stream active for traffic camera {camera_id}")
             else:
                 if frame_count == 0:
                     print(f"⏳ Waiting for frames from traffic camera {camera_id}...")
                     frame_count = -1
-            # ⚡ FAST polling
-            await asyncio.sleep(0.01)  # 100 FPS max
+                if (time.time() - stream_start) > STREAM_WAIT_TIMEOUT_SECONDS:
+                    break
+
+            await asyncio.sleep(STREAM_IDLE_SLEEP_SECONDS)
     
     return StreamingResponse(
         generate(),

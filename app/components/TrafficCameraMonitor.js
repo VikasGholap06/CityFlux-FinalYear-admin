@@ -439,12 +439,13 @@ export default function TrafficCameraMonitor() {
             const data = JSON.parse(event.data);
             
             if (data.type === 'traffic_update') {
-              const updateData = data.data || {};
-              console.log('🚗 Traffic camera update:', data.camera_id);
+              const updateData = data.data || data;
+              const updateTargetId = updateData.target_id || data.target_id || data.camera_id;
+              console.log('🚗 Traffic camera update:', updateTargetId);
               
               setCameraStatus(prev => ({
                 ...prev,
-                [data.camera_id]: {
+                [updateTargetId]: {
                   cameraConnected: true,
                   lastUpdate: new Date().toISOString(),
                   vehicleCount: updateData.vehicle_count || 0,
