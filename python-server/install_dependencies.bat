@@ -31,6 +31,12 @@ python -m pip install easyocr>=1.7.0
 echo.
 echo Installing PaddleOCR (BEST accuracy for number plates)...
 python -m pip install paddlepaddle paddleocr
+if errorlevel 1 (
+    echo.
+    echo [WARN] PaddleOCR installation failed on this Python build.
+    echo [WARN] PaddleOCR wheels are commonly available on Python 3.10/3.11.
+    echo [WARN] EasyOCR will still run, and webcam_server.py will auto fallback to CPU OCR.
+)
 
 echo.
 echo [6/6] Installing Firebase and Utilities...

@@ -265,8 +265,9 @@ cv2.putText(evidence_frame, timestamp_text, (20, 70), ...)
 ### Update Firebase:
 
 ```bash
-# Deploy the new rules
+# Deploy Firestore + Storage rules
 firebase deploy --only firestore:rules
+firebase deploy --only storage
 ```
 
 Or manually in Firebase Console:
@@ -275,6 +276,9 @@ Or manually in Firebase Console:
 3. Go to Firestore Database → Rules
 4. Copy the updated rules from `firestore.rules`
 5. Click "Publish"
+6. Go to Storage → Rules
+7. Copy rules from `storage.rules`
+8. Click "Publish"
 
 ---
 

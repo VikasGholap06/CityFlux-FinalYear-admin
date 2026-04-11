@@ -1,6 +1,7 @@
 # CityFlux Real-Time Camera Server Dependencies v4.0
 # Install: pip install -r requirements.txt
 # For PaddleOCR: pip install paddlepaddle paddleocr (separate install)
+# Note: PaddleOCR may not provide wheels for every Python version (e.g. 3.13).
 
 # ==================== WEB FRAMEWORK ====================
 fastapi>=0.109.0
