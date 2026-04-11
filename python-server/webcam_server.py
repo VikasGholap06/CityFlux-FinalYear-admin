@@ -1,5 +1,5 @@
-"""
-🎥 CityFlux USB Webcam Detection Server
+﻿"""
+ðŸŽ¥ CityFlux USB Webcam Detection Server
 ========================================
 Direct USB Webcam Support for Traffic & Parking Detection
 Replaces Mobile Camera with Zebion USB Webcam / CCTV
@@ -9,7 +9,7 @@ Features:
 - Direct OpenCV VideoCapture integration
 - Support for both Traffic and Parking detection
 - YOLOv8 AI vehicle detection
-- 🚗 ANPR (Automatic Number Plate Recognition) for traffic mode
+- ðŸš— ANPR (Automatic Number Plate Recognition) for traffic mode
 - Real-time dashboard updates via WebSocket
 - Firebase integration for status updates
 
@@ -20,12 +20,13 @@ import asyncio
 import base64
 import json
 import os
+import re
 import socket
 import ssl
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 from dataclasses import dataclass
@@ -40,6 +41,18 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import uvicorn
 import httpx
 
+# Keep console logging safe on Windows code pages.
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # ==================== ANPR ENGINE IMPORT ====================
 
 ANPR_AVAILABLE = False
@@ -48,9 +61,9 @@ anpr_pipeline = None
 try:
     from anpr_engine import ANPRPipeline, ANPRConfig
     ANPR_AVAILABLE = True
-    print("✅ ANPR Engine loaded successfully!")
+    print("âœ… ANPR Engine loaded successfully!")
 except ImportError as e:
-    print(f"⚠️ ANPR Engine not available: {e}")
+    print(f"âš ï¸ ANPR Engine not available: {e}")
     print("   Number plate recognition disabled. Run: pip install paddlepaddle paddleocr")
 
 # ==================== FIREBASE CONFIG ====================
@@ -80,11 +93,11 @@ class ParkingAI:
     """YOLOv8-based vehicle detection for parking and traffic"""
     
     VEHICLE_CLASSES = {
-        2: ("car", "#00FF00", "🚗"),
-        3: ("motorcycle", "#FFFF00", "🏍️"),
-        5: ("bus", "#FF8800", "🚌"),
-        7: ("truck", "#FF0000", "🚛"),
-        1: ("bicycle", "#00FFFF", "🚲"),
+        2: ("car", "#00FF00", "CAR"),
+        3: ("motorcycle", "#FFFF00", "BIKE"),
+        5: ("bus", "#FF8800", "BUS"),
+        7: ("truck", "#FF0000", "TRUCK"),
+        1: ("bicycle", "#00FFFF", "CYCLE"),
     }
     
     SLOT_SIZES = {
@@ -98,12 +111,14 @@ class ParkingAI:
     def __init__(self):
         self.use_yolo = False
         self.model = None
+        self.yolo_device = "cpu"
+        self.yolo_half = False
         self.frame_count = 0
         # Perspective-aware detection settings for angled USB webcam feeds
         self.confidence_threshold = 0.12  # Increased from 0.08 to reduce false positives
         self.iou_threshold = 0.35
-        self.inference_size = 960
-        self.angle_tta_degrees = (-12, 0, 12)
+        self.inference_size = 640
+        self.angle_tta_degrees = ()
         # Detection smoothing - keeps last N detections to reduce flickering
         self.detection_history: Dict[str, List[int]] = {}
         self.history_size = 5  # Increased from 3 for more stable averaging
@@ -211,12 +226,12 @@ class ParkingAI:
             if model_path.exists():
                 self.model = YOLO(str(model_path))
                 self.use_yolo = True
-                print(f"✅ YOLOv8 model loaded successfully: {model_path}")
+                print(f"âœ… YOLOv8 model loaded successfully: {model_path}")
             else:
-                print(f"⚠️ YOLOv8 model not found at {model_path}")
+                print(f"âš ï¸ YOLOv8 model not found at {model_path}")
                 self._init_fallback()
         except Exception as e:
-            print(f"⚠️ YOLOv8 init failed: {e}")
+            print(f"âš ï¸ YOLOv8 init failed: {e}")
             self._init_fallback()
     
     def _init_fallback(self):
@@ -224,12 +239,11 @@ class ParkingAI:
         self.bg_subtractor = cv2.createBackgroundSubtractorMOG2(
             history=500, varThreshold=50, detectShadows=True
         )
-        print("📷 Using OpenCV fallback detection")
+        print("ðŸ“· Using OpenCV fallback detection")
     
     def detect_vehicles(self, frame: np.ndarray) -> List[dict]:
         """Detect vehicles in frame using YOLOv8 or fallback"""
         self.frame_count += 1
-        
         if self.use_yolo and self.model:
             return self._yolo_detection(frame)
         return self._fallback_detection(frame)
@@ -440,7 +454,7 @@ class ParkingAI:
                     
                     _, color, emoji = self.VEHICLE_CLASSES.get(
                         2 if vehicle_type == "car" else 3,
-                        ("car", "#00FF00", "🚗")
+                        ("car", "#00FF00", "CAR")
                     )
                     
                     detections.append({
@@ -457,85 +471,113 @@ class ParkingAI:
         return detections
     
     def draw_overlay(self, frame: np.ndarray, detections: List[dict], info: dict) -> np.ndarray:
-        """Draw professional HUD overlay on frame"""
+        """Draw clean, ASCII-safe HUD overlay on frame."""
         overlay = frame.copy()
         h, w = frame.shape[:2]
-        
-        # Draw detection boxes
+        mode = str(info.get("mode", "PARKING")).upper()
+
+        def vehicle_label(v_type: str) -> str:
+            return {
+                "car": "CAR",
+                "motorcycle": "BIKE",
+                "bus": "BUS",
+                "truck": "TRUCK",
+                "bicycle": "CYCLE",
+            }.get(str(v_type).lower(), str(v_type).upper())
+
+        # Draw detection boxes and labels.
         for det in detections:
             x1, y1, x2, y2 = det["bbox"]
             color_hex = det.get("color", "#00FF00")
-            
-            # Convert hex to BGR
-            color_bgr = tuple(int(color_hex.lstrip('#')[i:i+2], 16) for i in (4, 2, 0))
-            
-            # Draw box
+            plate_text = str(det.get("plate") or det.get("plate_number") or "").strip()
+            booking_check_pending = bool(det.get("booking_check_pending", False))
+            booking_authorized = det.get("booking_authorized", True)
+            if booking_check_pending:
+                booking_authorized = True
+
+            try:
+                color_bgr = tuple(int(color_hex.lstrip("#")[i:i + 2], 16) for i in (4, 2, 0))
+            except Exception:
+                color_bgr = (0, 255, 0)
+
+            if mode == "PARKING":
+                color_bgr = (0, 255, 0)
+            elif booking_check_pending:
+                color_bgr = (0, 220, 255)  # amber/yellow for pending checks
+            elif booking_authorized is False:
+                color_bgr = (0, 255, 0)
+
+            v_label = vehicle_label(det.get("type", "vehicle"))
+            conf_pct = int(round(float(det.get("confidence", 0.0) or 0.0) * 100))
+
+            if plate_text:
+                if booking_check_pending:
+                    label = f"{plate_text[:14]} | CHECKING"
+                elif booking_authorized is False:
+                    label = f"{plate_text[:14]} | NO BOOKING"
+                else:
+                    label = f"{plate_text[:14]} | BOOKED"
+            else:
+                if booking_check_pending:
+                    label = f"{v_label} {conf_pct}% | CHECKING"
+                else:
+                    label = f"{v_label} {conf_pct}%"
+
+            # Box + label tag.
             cv2.rectangle(overlay, (x1, y1), (x2, y2), color_bgr, 2)
-            
-            # Draw label
-            label = f"{det['emoji']} {det['type'].upper()} {det['confidence']:.0%}"
-            font_scale = 0.5
-            thickness = 1
-            (label_w, label_h), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
-            
-            cv2.rectangle(overlay, (x1, y1 - label_h - 10), (x1 + label_w + 10, y1), color_bgr, -1)
-            cv2.putText(overlay, label, (x1 + 5, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), thickness)
-        
-        # Draw top info bar
-        cv2.rectangle(overlay, (0, 0), (w, 60), (0, 0, 0), -1)
-        cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, overlay)
-        
-        # Mode indicator
-        mode = info.get("mode", "PARKING")
-        mode_color = (0, 255, 136) if mode == "PARKING" else (0, 165, 255)
-        cv2.putText(overlay, f"🎥 {mode} MODE", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, mode_color, 2)
-        
-        # Camera name
-        cam_name = info.get("name", "USB Webcam")[:30]
-        cv2.putText(overlay, cam_name, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-        
-        # Stats on right side - Always show vehicle count + confidence indicator
+            font_scale = 0.52
+            thickness = 2
+            (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+            tag_y1 = max(0, y1 - lh - 12)
+            cv2.rectangle(overlay, (x1, tag_y1), (x1 + lw + 12, y1), (20, 20, 20), -1)
+            cv2.rectangle(overlay, (x1, tag_y1), (x1 + lw + 12, y1), color_bgr, 1)
+            cv2.putText(
+                overlay,
+                label,
+                (x1 + 6, y1 - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                font_scale,
+                (240, 240, 240),
+                thickness,
+            )
+
+        # Top HUD panel.
+        hud = overlay.copy()
+        panel_h = 78
+        cv2.rectangle(hud, (0, 0), (w, panel_h), (10, 10, 10), -1)
+        cv2.addWeighted(hud, 0.72, overlay, 0.28, 0, overlay)
+
+        cam_name = str(info.get("name", "CAMERA")).strip()[:36]
+        total = int(info.get("total_slots", 0) or 0)
+        occupied = int(info.get("occupied", 0) or 0)
+        available = int(info.get("available", 0) or 0)
+        booking_sync_ready = bool(info.get("booking_sync_ready", True))
+        vehicle_count = len(detections)
+        avg_conf = sum(float(d.get("confidence", 0.0) or 0.0) for d in detections) / len(detections) if detections else 0.0
+        conf_pct = int(round(avg_conf * 100))
+
+        mode_color = (0, 235, 130) if mode == "PARKING" else (0, 170, 255)
+        cv2.putText(overlay, f"CITYFLUX {mode} CAMERA", (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.63, mode_color, 2)
+        cv2.putText(overlay, cam_name, (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (210, 210, 210), 1)
+
+        right_x = max(10, w - 360)
+        cv2.putText(overlay, f"VEHICLES: {vehicle_count}", (right_x, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
         if mode == "PARKING":
-            total = info.get("total_slots", 0)
-            occupied = info.get("occupied", 0)
-            available = info.get("available", 0)
-            
-            stats_text = f"Available: {available}/{total}"
-            cv2.putText(overlay, stats_text, (w - 180, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-            
-            occupancy = round((occupied / total) * 100) if total > 0 else 0
-            occ_color = (0, 255, 0) if occupancy < 70 else (0, 165, 255) if occupancy < 90 else (0, 0, 255)
-            cv2.putText(overlay, f"Occupancy: {occupancy}%", (w - 180, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.5, occ_color, 1)
-            
-            # Robust vehicle count with confidence indicator
-            vehicle_count = len(detections)
-            avg_conf = sum(d.get("confidence", 0.08) for d in detections) / len(detections) if detections else 0
-            conf_color = (0, 255, 0) if avg_conf > 0.3 else (0, 165, 255) if avg_conf > 0.15 else (0, 0, 255)
-            count_text = f"Vehicles: {vehicle_count}"
-            cv2.putText(overlay, count_text, (w - 180, h - 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, conf_color, 2)
+            occ_pct = int(round((occupied / total) * 100)) if total > 0 else 0
+            occ_color = (0, 220, 120) if occ_pct < 70 else (0, 190, 255) if occ_pct < 90 else (0, 0, 255)
+            cv2.putText(overlay, f"SLOTS: {occupied}/{total}  FREE: {available}", (right_x, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.5, occ_color, 1)
+            sync_text = "READY" if booking_sync_ready else "PENDING"
+            sync_color = (0, 220, 120) if booking_sync_ready else (0, 220, 255)
+            cv2.putText(overlay, f"BOOKING SYNC: {sync_text}", (right_x, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.48, sync_color, 1)
         else:
-            vehicle_count = len(detections)
-            # Color code: green=high conf, yellow=medium, red=low
-            avg_conf = sum(d.get("confidence", 0.08) for d in detections) / len(detections) if detections else 0
-            conf_color = (0, 255, 0) if avg_conf > 0.3 else (0, 165, 255) if avg_conf > 0.15 else (0, 0, 255)
-            count_text = f"Vehicles: {vehicle_count}"
-            cv2.putText(overlay, count_text, (w - 150, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, conf_color, 2)
-            # Add confidence indicator
-            conf_text = f"Conf: {avg_conf:.2f}"
-            cv2.putText(overlay, conf_text, (w - 150, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.4, conf_color, 1)
-        
-        # LIVE indicator
-        cv2.circle(overlay, (w - 20, 30), 8, (0, 0, 255), -1)
-        cv2.putText(overlay, "LIVE", (w - 60, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
-        
-        # AI badge
-        ai_text = "YOLOv8" if self.use_yolo else "OpenCV"
-        cv2.putText(overlay, f"AI: {ai_text}", (w - 100, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 136), 1)
-        
-        # Timestamp
+            cv2.putText(overlay, f"AVG CONF: {conf_pct}%", (right_x, 47), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1)
+
+        # Footer line: timestamp + engine.
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        cv2.putText(overlay, ts, (10, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
-        
+        ai_text = "YOLOv8" if self.use_yolo else "OpenCV"
+        cv2.putText(overlay, ts, (12, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (210, 210, 210), 1)
+        cv2.putText(overlay, f"AI: {ai_text}", (max(10, w - 125), h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 235, 130), 1)
+
         return overlay
 
 
@@ -550,12 +592,12 @@ class WebcamManager:
         self.camera_running: Dict[str, bool] = {}
         self.latest_frames: Dict[str, bytes] = {}
         self.camera_info: Dict[str, dict] = {}
-        # ⚡ REAL-TIME: Store latest raw frames for instant access
+        # âš¡ REAL-TIME: Store latest raw frames for instant access
         self.raw_frames: Dict[str, np.ndarray] = {}
         self.frame_locks: Dict[str, threading.Lock] = {}
     
     def _frame_grabber_thread(self, camera_id: str, cap: cv2.VideoCapture):
-        """⚡ REAL-TIME: Dedicated thread to continuously grab latest frames (no buffering)"""        
+        """âš¡ REAL-TIME: Dedicated thread to continuously grab latest frames (no buffering)"""        
         while self.camera_running.get(camera_id, False):
             try:
                 # Continuously flush buffer to get most recent frame
@@ -571,7 +613,7 @@ class WebcamManager:
             time.sleep(0.001)
     
     def get_latest_frame(self, camera_id: str) -> Optional[np.ndarray]:
-        """⚡ REAL-TIME: Get the latest frame captured by the grabber thread"""
+        """âš¡ REAL-TIME: Get the latest frame captured by the grabber thread"""
         if camera_id not in self.raw_frames:
             return None
         with self.frame_locks.get(camera_id, threading.Lock()):
@@ -605,9 +647,9 @@ class WebcamManager:
                 cap.release()
         
         if not devices:
-            print("⚠️ No USB webcams found!")
+            print("âš ï¸ No USB webcams found!")
         else:
-            print(f"📷 Found {len(devices)} webcam(s):")
+            print(f"ðŸ“· Found {len(devices)} webcam(s):")
             for d in devices:
                 print(f"   [{d.index}] {d.name}")
         
@@ -617,13 +659,13 @@ class WebcamManager:
                      target_id: str, target_name: str, total_slots: int = 20) -> bool:
         """Start streaming from a webcam device"""
         if camera_id in self.active_cameras:
-            print(f"⚠️ Camera {camera_id} already active")
+            print(f"âš ï¸ Camera {camera_id} already active")
             return False
         
         cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
         
         if not cap.isOpened():
-            print(f"❌ Failed to open camera {device_index}")
+            print(f"âŒ Failed to open camera {device_index}")
             return False
         
         # Set camera properties for REAL-TIME with minimal latency
@@ -631,18 +673,14 @@ class WebcamManager:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_FPS, 30)
         
-        # ⚡ CRITICAL: Minimize buffer for real-time (no frame delay)
+        # âš¡ CRITICAL: Minimize buffer for real-time (no frame delay)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         
-        # ⚡ FOURCC codec for faster capture
+        # âš¡ FOURCC codec for faster capture
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
         
-        # Auto-focus and auto-exposure for varying distances
-        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
-        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
-        
-        # ⚡ Flush any stale frames in buffer
-        for _ in range(5):
+        # âš¡ Flush any stale frames in buffer
+        for _ in range(CAMERA_STARTUP_BUFFER_FLUSH_FRAMES):
             cap.grab()
         
         self.active_cameras[camera_id] = cap
@@ -653,10 +691,15 @@ class WebcamManager:
             "target_id": target_id,
             "target_name": target_name,
             "total_slots": total_slots,
-            "started_at": datetime.now().isoformat()
+            "started_at": datetime.now().isoformat(),
+            "started_ts": time.time(),
+            "booking_sync_ready": False,
+            "booking_sync_last_try": 0.0,
+            "booking_sync_booking_count": 0,
+            "booking_pending_queue": {},
         }
         
-        # ⚡ REAL-TIME: Start dedicated frame grabber thread for minimal latency
+        # âš¡ REAL-TIME: Start dedicated frame grabber thread for minimal latency
         self.frame_locks[camera_id] = threading.Lock()
         grabber_thread = threading.Thread(
             target=self._frame_grabber_thread,
@@ -666,7 +709,7 @@ class WebcamManager:
         grabber_thread.start()
         self.camera_threads[camera_id] = grabber_thread
         
-        print(f"✅ Camera {camera_id} started with REAL-TIME grabber (Device {device_index}, Mode: {mode.value})")
+        print(f"âœ… Camera {camera_id} started with REAL-TIME grabber (Device {device_index}, Mode: {mode.value})")
         return True
     
     def stop_camera(self, camera_id: str) -> bool:
@@ -690,7 +733,7 @@ class WebcamManager:
         self.raw_frames.pop(camera_id, None)
         self.frame_locks.pop(camera_id, None)
         
-        print(f"⏹️ Camera {camera_id} stopped")
+        print(f"â¹ï¸ Camera {camera_id} stopped")
         return True
     
     def read_frame(self, camera_id: str) -> Optional[np.ndarray]:
@@ -745,9 +788,9 @@ if ANPR_AVAILABLE:
             enable_tracking=True,
         )
         anpr_pipeline = ANPRPipeline(anpr_config)
-        print("✅ ANPR Pipeline initialized for traffic mode")
+        print("âœ… ANPR Pipeline initialized for traffic mode")
     except Exception as e:
-        print(f"⚠️ ANPR Pipeline init error: {e}")
+        print(f"âš ï¸ ANPR Pipeline init error: {e}")
         anpr_pipeline = None
 
 # WebSocket connections
@@ -760,15 +803,33 @@ latest_traffic_frames: Dict[str, bytes] = {}
 latest_frame_timestamps: Dict[str, float] = {}
 latest_traffic_frame_timestamps: Dict[str, float] = {}
 
+
+def _env_float_safe(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int_safe(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
 # Snapshot-first pipeline settings to reduce camera and dashboard lag
-SNAPSHOT_INTERVAL_SECONDS = 1.0
-STREAM_IDLE_SLEEP_SECONDS = 0.1
+SNAPSHOT_INTERVAL_SECONDS = _env_float_safe("CITYFLUX_SNAPSHOT_INTERVAL_SECONDS", 0.08)
+STARTUP_FAST_WINDOW_SECONDS = _env_float_safe("CITYFLUX_STARTUP_FAST_WINDOW_SECONDS", 6.0)
+STARTUP_SNAPSHOT_INTERVAL_SECONDS = _env_float_safe("CITYFLUX_STARTUP_SNAPSHOT_INTERVAL_SECONDS", 0.2)
+CAMERA_STARTUP_BUFFER_FLUSH_FRAMES = max(0, _env_int_safe("CITYFLUX_CAMERA_STARTUP_BUFFER_FLUSH_FRAMES", 1))
+STREAM_IDLE_SLEEP_SECONDS = _env_float_safe("CITYFLUX_STREAM_IDLE_SLEEP_SECONDS", 0.02)
 STREAM_WAIT_TIMEOUT_SECONDS = 30.0
 SNAPSHOT_JPEG_QUALITY = 58
-WEBSOCKET_JPEG_QUALITY = 48
+WEBSOCKET_JPEG_QUALITY = 42
 MAX_TRANSMIT_WIDTH = 960
-LIVE_PREVIEW_JPEG_QUALITY = 52
-LIVE_PREVIEW_MAX_WIDTH = 960
+LIVE_PREVIEW_JPEG_QUALITY = 44
+LIVE_PREVIEW_MAX_WIDTH = 1280
 
 # Parking data
 parking_data: Dict[str, dict] = {}
@@ -777,7 +838,59 @@ parking_data: Dict[str, dict] = {}
 detected_plates: Dict[str, List[dict]] = {}  # camera_id -> list of recent plates
 traffic_data: Dict[str, dict] = {}
 last_processed_at: Dict[str, float] = {}
+frame_tick_by_camera: Dict[str, int] = {}
 latest_detections: Dict[str, List[dict]] = {}
+
+# Plate OCR stabilization + performance cache
+plate_ocr_cache: Dict[str, List[dict]] = {}
+PLATE_CACHE_TTL_SECONDS = _env_float_safe("CITYFLUX_PLATE_CACHE_TTL_SECONDS", 6.0)
+PLATE_OCR_RETRY_SECONDS = _env_float_safe("CITYFLUX_PLATE_OCR_RETRY_SECONDS", 0.45)
+PLATE_CACHE_MAX_ENTRIES_PER_CAMERA = _env_int_safe("CITYFLUX_PLATE_CACHE_MAX_ENTRIES", 200)
+PLATE_CACHE_MATCH_IOU = 0.30
+PLATE_CACHE_MATCH_OVERLAP_MIN = 0.55
+
+# Booking-validation cache (parking mode)
+parking_booking_cache: Dict[str, dict] = {}
+parking_booking_plate_index_cache: Dict[str, dict] = {}
+parking_booking_lookup_state: Dict[str, bool] = {}
+booking_refresh_tasks: Dict[str, asyncio.Task] = {}
+unbooked_violation_cooldown: Dict[str, float] = {}
+unbooked_plate_tracker: Dict[str, dict] = {}
+BOOKING_CACHE_TTL_SECONDS = _env_float_safe("CITYFLUX_BOOKING_CACHE_TTL_SECONDS", 2.0)
+BOOKING_FETCH_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_BOOKING_FETCH_TIMEOUT_SECONDS", 3.0)
+BOOKING_GRACE_BEFORE_SECONDS = _env_float_safe("CITYFLUX_BOOKING_GRACE_BEFORE_SECONDS", 900.0)
+BOOKING_GRACE_AFTER_SECONDS = _env_float_safe("CITYFLUX_BOOKING_GRACE_AFTER_SECONDS", 600.0)
+UNBOOKED_VIOLATION_COOLDOWN_SECONDS = _env_float_safe("CITYFLUX_UNBOOKED_VIOLATION_COOLDOWN_SECONDS", 90.0)
+UNBOOKED_CONFIRM_FRAMES = max(1, _env_int_safe("CITYFLUX_UNBOOKED_CONFIRM_FRAMES", 1))
+UNBOOKED_MIN_CONFIDENCE = _env_float_safe("CITYFLUX_UNBOOKED_MIN_CONFIDENCE", 0.60)
+UNBOOKED_TRACK_TTL_SECONDS = _env_float_safe("CITYFLUX_UNBOOKED_TRACK_TTL_SECONDS", 6.0)
+BOOKING_REQUIRE_PAYMENT_COMPLETED = os.getenv("CITYFLUX_BOOKING_REQUIRE_PAYMENT_COMPLETED", "1").strip() != "0"
+BOOKING_PERMISSION_DENIED_BACKOFF_SECONDS = _env_float_safe(
+    "CITYFLUX_BOOKING_PERMISSION_DENIED_BACKOFF_SECONDS", 60.0
+)
+BOOKING_SYNC_RETRY_SECONDS = _env_float_safe("CITYFLUX_BOOKING_SYNC_RETRY_SECONDS", 3.0)
+PARKING_PLATE_OCR_MAX_RETRIES_PER_CYCLE = max(1, _env_int_safe("CITYFLUX_PARKING_PLATE_OCR_MAX_RETRIES_PER_CYCLE", 3))
+background_tasks: Set[asyncio.Task] = set()
+PARKING_STATUS_UPDATE_INTERVAL_SECONDS = _env_float_safe(
+    "CITYFLUX_PARKING_STATUS_UPDATE_INTERVAL_SECONDS", 1.2
+)
+TRAFFIC_STATUS_UPDATE_INTERVAL_SECONDS = _env_float_safe(
+    "CITYFLUX_TRAFFIC_STATUS_UPDATE_INTERVAL_SECONDS", 1.0
+)
+parking_status_last_update: Dict[str, float] = {}
+traffic_status_last_update: Dict[str, float] = {}
+snapshot_log_last_ts: Dict[str, float] = {}
+SNAPSHOT_LOG_INTERVAL_SECONDS = _env_float_safe("CITYFLUX_SNAPSHOT_LOG_INTERVAL_SECONDS", 3.0)
+
+BOOKING_FETCH_ERROR_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_BOOKING_FETCH_ERROR_BACKOFF_SECONDS", 8.0)
+PARKING_UPDATE_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_PARKING_UPDATE_TIMEOUT_SECONDS", 4.0)
+TRAFFIC_UPDATE_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_TRAFFIC_UPDATE_TIMEOUT_SECONDS", 4.0)
+UNBOOKED_VIOLATION_POST_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_UNBOOKED_VIOLATION_POST_TIMEOUT_SECONDS", 12.0)
+STORAGE_UPLOAD_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_STORAGE_UPLOAD_TIMEOUT_SECONDS", 8.0)
+FIREBASE_WRITE_ERROR_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_WRITE_ERROR_BACKOFF_SECONDS", 10.0)
+firebase_backoff_until: Dict[str, float] = {}
+FIREBASE_NETWORK_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_NETWORK_BACKOFF_SECONDS", 20.0)
+firebase_network_backoff_until: float = 0.0
 
 
 def preprocess_for_detection(frame: np.ndarray) -> np.ndarray:
@@ -803,6 +916,899 @@ def preprocess_for_detection(frame: np.ndarray) -> np.ndarray:
         return frame
 
 
+def _schedule_background_task(coro) -> None:
+    """Run IO-heavy side effects without blocking frame processing."""
+    try:
+        task = asyncio.create_task(coro)
+        background_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task) -> None:
+            background_tasks.discard(done_task)
+            try:
+                done_task.result()
+            except Exception as e:
+                print(f"Background task error: {e}")
+
+        task.add_done_callback(_on_done)
+    except Exception as e:
+        print(f"Failed to schedule background task: {e}")
+
+
+def _should_send_parking_status_update(parking_id: str, now_ts: float) -> bool:
+    """Throttle parking status PATCH calls to keep camera loop responsive."""
+    last = float(parking_status_last_update.get(parking_id, 0.0) or 0.0)
+    if (now_ts - last) < PARKING_STATUS_UPDATE_INTERVAL_SECONDS:
+        return False
+    parking_status_last_update[parking_id] = now_ts
+    return True
+
+
+def _should_send_traffic_status_update(camera_id: str, now_ts: float) -> bool:
+    """Throttle traffic status PATCH calls to keep camera loop responsive."""
+    last = float(traffic_status_last_update.get(camera_id, 0.0) or 0.0)
+    if (now_ts - last) < TRAFFIC_STATUS_UPDATE_INTERVAL_SECONDS:
+        return False
+    traffic_status_last_update[camera_id] = now_ts
+    return True
+
+
+def _firebase_backoff_key(kind: str, target: str) -> str:
+    return f"{kind}:{target}"
+
+
+def _is_firebase_backoff_active(kind: str, target: str, now_ts: float) -> bool:
+    return now_ts < float(firebase_backoff_until.get(_firebase_backoff_key(kind, target), 0.0) or 0.0)
+
+
+def _set_firebase_backoff(kind: str, target: str, duration_seconds: float, now_ts: Optional[float] = None) -> None:
+    ts = time.time() if now_ts is None else now_ts
+    firebase_backoff_until[_firebase_backoff_key(kind, target)] = ts + max(0.5, float(duration_seconds))
+
+
+def _is_network_timeout_error(exc: Exception) -> bool:
+    return isinstance(exc, (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError))
+
+
+def _is_global_firebase_network_backoff_active(now_ts: float) -> bool:
+    return now_ts < float(firebase_network_backoff_until or 0.0)
+
+
+def _set_global_firebase_network_backoff(duration_seconds: float, now_ts: Optional[float] = None) -> None:
+    global firebase_network_backoff_until
+    ts = time.time() if now_ts is None else now_ts
+    firebase_network_backoff_until = ts + max(1.0, float(duration_seconds))
+
+
+def _throttled_snapshot_log(camera_id: str, message: str, now_ts: float) -> None:
+    last = float(snapshot_log_last_ts.get(camera_id, 0.0) or 0.0)
+    if (now_ts - last) < SNAPSHOT_LOG_INTERVAL_SECONDS:
+        return
+    snapshot_log_last_ts[camera_id] = now_ts
+    print(message)
+
+
+def _remaining_seconds(until_ts: float, now_ts: float) -> float:
+    return round(max(0.0, float(until_ts or 0.0) - now_ts), 2)
+
+
+def anpr_bbox_xywh_to_xyxy(bbox: List[int]) -> List[int]:
+    """Convert ANPR bbox [x, y, w, h] to [x1, y1, x2, y2]."""
+    if not bbox or len(bbox) != 4:
+        return [0, 0, 0, 0]
+
+    x, y, w, h = map(int, bbox)
+    return [x, y, x + max(1, w), y + max(1, h)]
+
+
+def _plate_bboxes_match(box_a: List[int], box_b: List[int]) -> bool:
+    """Match two vehicle boxes for OCR cache reuse."""
+    try:
+        iou = parking_ai._box_iou(box_a, box_b)
+        overlap = parking_ai._box_overlap_min_ratio(box_a, box_b)
+        return iou >= PLATE_CACHE_MATCH_IOU or overlap >= PLATE_CACHE_MATCH_OVERLAP_MIN
+    except Exception:
+        return False
+
+
+def _prune_plate_cache(camera_id: str, now_ts: float) -> List[dict]:
+    entries = plate_ocr_cache.get(camera_id, [])
+    fresh = [
+        e for e in entries
+        if (now_ts - float(e.get("updated_at", 0.0))) <= PLATE_CACHE_TTL_SECONDS
+        or (now_ts - float(e.get("last_ocr_try", 0.0))) <= (PLATE_CACHE_TTL_SECONDS * 0.75)
+    ]
+    if len(fresh) > PLATE_CACHE_MAX_ENTRIES_PER_CAMERA:
+        fresh = fresh[-PLATE_CACHE_MAX_ENTRIES_PER_CAMERA:]
+    plate_ocr_cache[camera_id] = fresh
+    return fresh
+
+
+def get_cached_plate(camera_id: str, bbox_xyxy: List[int], now_ts: float) -> tuple[str, float]:
+    """Return recently recognized plate for a matching vehicle bbox."""
+    entries = _prune_plate_cache(camera_id, now_ts)
+    for entry in reversed(entries):
+        if _plate_bboxes_match(entry.get("bbox", [0, 0, 0, 0]), bbox_xyxy):
+            plate = str(entry.get("plate", "")).strip()
+            conf = float(entry.get("confidence", 0.0) or 0.0)
+            if plate:
+                return plate, conf
+    return "", 0.0
+
+
+def should_retry_plate_ocr(camera_id: str, bbox_xyxy: List[int], now_ts: float) -> bool:
+    """
+    Limit expensive fallback OCR retries for the same vehicle region.
+    Returns True when a new OCR attempt should be made.
+    """
+    entries = _prune_plate_cache(camera_id, now_ts)
+    for entry in entries:
+        if _plate_bboxes_match(entry.get("bbox", [0, 0, 0, 0]), bbox_xyxy):
+            last_try = float(entry.get("last_ocr_try", 0.0) or 0.0)
+            if (now_ts - last_try) < PLATE_OCR_RETRY_SECONDS:
+                return False
+            entry["last_ocr_try"] = now_ts
+            entry["bbox"] = bbox_xyxy
+            return True
+
+    entries.append({
+        "bbox": bbox_xyxy,
+        "plate": "",
+        "confidence": 0.0,
+        "updated_at": 0.0,
+        "last_ocr_try": now_ts,
+    })
+    plate_ocr_cache[camera_id] = entries
+    return True
+
+
+def update_plate_cache(camera_id: str, bbox_xyxy: List[int], plate_text: str, confidence: float, now_ts: float) -> None:
+    """Store normalized plate text for fast temporal reuse."""
+    if not plate_text:
+        return
+
+    entries = _prune_plate_cache(camera_id, now_ts)
+    for entry in entries:
+        if _plate_bboxes_match(entry.get("bbox", [0, 0, 0, 0]), bbox_xyxy):
+            entry["bbox"] = bbox_xyxy
+            entry["plate"] = plate_text
+            entry["confidence"] = float(confidence)
+            entry["updated_at"] = now_ts
+            entry["last_ocr_try"] = now_ts
+            return
+
+    entries.append({
+        "bbox": bbox_xyxy,
+        "plate": plate_text,
+        "confidence": float(confidence),
+        "updated_at": now_ts,
+        "last_ocr_try": now_ts,
+    })
+    if len(entries) > PLATE_CACHE_MAX_ENTRIES_PER_CAMERA:
+        entries = entries[-PLATE_CACHE_MAX_ENTRIES_PER_CAMERA:]
+    plate_ocr_cache[camera_id] = entries
+
+
+INDIAN_STANDARD_PLATE_RE = re.compile(r"^[A-Z]{2}\d{2}[A-Z]{1,3}\d{4}$")
+INDIAN_BH_PLATE_RE = re.compile(r"^\d{2}BH\d{4}[A-Z]{2}$")
+INDIAN_OLD_PLATE_RE = re.compile(r"^[A-Z]{2,3}\d{4}$")
+INDIAN_STATE_CODES = {
+    "AN", "AP", "AR", "AS", "BR", "CG", "CH", "DD", "DL", "GA",
+    "GJ", "HP", "HR", "JH", "JK", "KA", "KL", "LA", "LD", "MH",
+    "ML", "MN", "MP", "MZ", "NL", "OD", "PB", "PY", "RJ", "SK",
+    "TN", "TR", "TS", "UK", "UP", "WB",
+}
+
+ALPHA_FIX_MAP = {
+    "0": "O",
+    "1": "I",
+    "2": "Z",
+    "4": "A",
+    "5": "S",
+    "6": "G",
+    "8": "B",
+}
+
+DIGIT_FIX_MAP = {
+    "O": "0",
+    "Q": "0",
+    "I": "1",
+    "L": "1",
+    "Z": "2",
+    "S": "5",
+    "B": "8",
+    "G": "6",
+    "A": "4",
+    "T": "1",
+}
+
+
+def _fix_chars_for_letters(text: str) -> str:
+    return "".join(ALPHA_FIX_MAP.get(ch, ch) for ch in text)
+
+
+def _fix_chars_for_digits(text: str) -> str:
+    return "".join(DIGIT_FIX_MAP.get(ch, ch) for ch in text)
+
+
+def _is_valid_indian_plate_format(plate: str) -> bool:
+    if INDIAN_BH_PLATE_RE.match(plate):
+        return True
+    if INDIAN_OLD_PLATE_RE.match(plate):
+        return True
+    if INDIAN_STANDARD_PLATE_RE.match(plate):
+        return plate[:2] in INDIAN_STATE_CODES
+    return False
+
+
+def normalize_indian_plate_text(raw_text: str) -> str:
+    """
+    Normalize OCR text and return only valid Indian plate formats.
+    Prioritizes exact formats like MH13SA2005.
+    """
+    if not raw_text:
+        return ""
+
+    cleaned = re.sub(r"[^A-Z0-9]", "", str(raw_text).upper())
+    if len(cleaned) < 6 or len(cleaned) > 12:
+        return ""
+
+    validator = getattr(anpr_pipeline, "validator", None) if anpr_pipeline else None
+    if validator:
+        try:
+            is_valid, corrected, _ = validator.validate_plate(cleaned)
+            if is_valid:
+                return corrected
+
+            corrected_try = validator.correct_ocr_errors(cleaned)
+            is_valid2, corrected2, _ = validator.validate_plate(corrected_try)
+            if is_valid2:
+                return corrected2
+        except Exception:
+            pass
+
+    if _is_valid_indian_plate_format(cleaned):
+        return cleaned
+
+    # Heuristic salvage for common 10-char standard plates.
+    if len(cleaned) == 10:
+        state = _fix_chars_for_letters(cleaned[:2])
+        district = _fix_chars_for_digits(cleaned[2:4])
+        series = _fix_chars_for_letters(cleaned[4:6])
+        number = _fix_chars_for_digits(cleaned[6:])
+        candidate = f"{state}{district}{series}{number}"
+        if _is_valid_indian_plate_format(candidate):
+            return candidate
+
+    return ""
+
+
+def _firestore_field_value(field: Optional[dict]):
+    """Extract primitive value from Firestore REST field payload."""
+    if not field:
+        return None
+    for key in (
+        "stringValue",
+        "integerValue",
+        "doubleValue",
+        "booleanValue",
+        "timestampValue",
+    ):
+        if key in field:
+            return field.get(key)
+    if "nullValue" in field:
+        return None
+    return None
+
+
+def _firestore_first_field_value(fields: dict, field_names: List[str]):
+    """Try multiple Firestore field names and return first non-empty value."""
+    for name in field_names:
+        value = _firestore_field_value(fields.get(name))
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return value != 0
+    token = str(value).strip().lower()
+    if token in {"1", "true", "yes", "y", "paid", "completed"}:
+        return True
+    if token in {"0", "false", "no", "n", "unpaid", "pending", ""}:
+        return False
+    return default
+
+
+def _normalize_token(value) -> str:
+    return str(value or "").strip().upper().replace(" ", "_")
+
+
+def _parse_firestore_timestamp(ts_value) -> Optional[datetime]:
+    if not ts_value:
+        return None
+    try:
+        ts_str = str(ts_value).replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ts_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _booking_is_active_now(booking: dict, now_utc: datetime) -> tuple[bool, str]:
+    """Validate booking state/time/payment for parking authorization."""
+    status = _normalize_token(booking.get("status", ""))
+    if status != "CONFIRMED":
+        return False, "status_not_confirmed"
+
+    if booking.get("cancelled_at"):
+        return False, "booking_cancelled"
+
+    if booking.get("exit_time"):
+        return False, "vehicle_exited"
+
+    if BOOKING_REQUIRE_PAYMENT_COMPLETED:
+        payment_status = _normalize_token(booking.get("payment_status", ""))
+        paid = _as_bool(booking.get("paid", False), default=False)
+        payment_required = _as_bool(booking.get("payment_required", True), default=True)
+
+        payment_done = payment_status in {"COMPLETED", "SUCCESS", "PAID", "CAPTURED"}
+        payment_exempt = (not payment_required) or payment_status in {
+            "",
+            "NA",
+            "N_A",
+            "NONE",
+            "NOT_REQUIRED",
+            "NOTREQUIRED",
+            "FREE",
+            "EXEMPT",
+        }
+
+        if not (payment_done or paid or payment_exempt):
+            return False, "payment_not_completed"
+
+    start_ts = booking.get("booking_start")
+    end_ts = booking.get("booking_end")
+
+    if start_ts and now_utc < (start_ts - timedelta(seconds=BOOKING_GRACE_BEFORE_SECONDS)):
+        return False, "booking_not_started"
+    if end_ts and now_utc > (end_ts + timedelta(seconds=BOOKING_GRACE_AFTER_SECONDS)):
+        return False, "booking_expired"
+
+    return True, "confirmed_active"
+
+
+async def fetch_confirmed_bookings_for_parking(parking_spot_id: str) -> tuple[List[dict], bool]:
+    """
+    Fetch confirmed bookings for one parking area.
+    Returns (bookings, lookup_available).
+    """
+    if not parking_spot_id:
+        return [], False
+
+    now_ts = time.time()
+    cached = parking_booking_cache.get(parking_spot_id)
+    if _is_global_firebase_network_backoff_active(now_ts):
+        if cached:
+            return cached.get("bookings", []), False
+        return [], False
+    if _is_firebase_backoff_active("booking_fetch", parking_spot_id, now_ts):
+        if cached:
+            return cached.get("bookings", []), False
+        return [], False
+
+    if cached:
+        backoff_until = float(cached.get("backoff_until", 0.0) or 0.0)
+        if now_ts < backoff_until:
+            return cached.get("bookings", []), False
+        if (now_ts - float(cached.get("fetched_at", 0.0))) < BOOKING_CACHE_TTL_SECONDS:
+            return cached.get("bookings", []), bool(parking_booking_lookup_state.get(parking_spot_id, True))
+
+    confirmed_only_query = {
+        "structuredQuery": {
+            "from": [{"collectionId": "bookings"}],
+            "where": {
+                "compositeFilter": {
+                    "op": "AND",
+                    "filters": [
+                        {
+                            "fieldFilter": {
+                                "field": {"fieldPath": "parkingSpotId"},
+                                "op": "EQUAL",
+                                "value": {"stringValue": parking_spot_id},
+                            }
+                        },
+                        {
+                            "fieldFilter": {
+                                "field": {"fieldPath": "status"},
+                                "op": "EQUAL",
+                                "value": {"stringValue": "CONFIRMED"},
+                            }
+                        },
+                    ],
+                }
+            },
+            "limit": 300,
+        }
+    }
+
+    fallback_by_parking_query = {
+        "structuredQuery": {
+            "from": [{"collectionId": "bookings"}],
+            "where": {
+                "fieldFilter": {
+                    "field": {"fieldPath": "parkingSpotId"},
+                    "op": "EQUAL",
+                    "value": {"stringValue": parking_spot_id},
+                }
+            },
+            "limit": 300,
+        }
+    }
+
+    url = f"{FIRESTORE_URL}:runQuery?key={FIREBASE_CONFIG['apiKey']}"
+    bookings: List[dict] = []
+    lookup_available = False
+
+    try:
+        async def _run_booking_query(payload: dict) -> tuple[int, List[dict], str]:
+            async with httpx.AsyncClient(timeout=BOOKING_FETCH_TIMEOUT_SECONDS) as client:
+                response = await client.post(url, json=payload)
+                status_code = int(response.status_code)
+                body_text = response.text[:280] if status_code != 200 else ""
+                if status_code != 200:
+                    return status_code, [], body_text
+
+                parsed = response.json()
+                rows = parsed if isinstance(parsed, list) else []
+                row_docs = []
+                for row in rows:
+                    doc = row.get("document")
+                    if doc:
+                        row_docs.append(doc)
+                return status_code, row_docs, ""
+
+        def _parse_booking_doc(doc: dict) -> Optional[dict]:
+            fields = doc.get("fields", {})
+            booking = {
+                "id": doc.get("name", "").split("/")[-1],
+                "parking_spot_id": _firestore_first_field_value(fields, ["parkingSpotId", "parking_id", "parkingId"]) or "",
+                "vehicle_number": _firestore_first_field_value(fields, ["vehicleNumber", "vehicle_number", "vehicleNo"]) or "",
+                "status": _firestore_first_field_value(fields, ["status", "bookingStatus"]) or "",
+                "payment_status": _firestore_first_field_value(fields, ["paymentStatus", "payment_status"]) or "",
+                "paid": _as_bool(_firestore_first_field_value(fields, ["paid", "isPaid"]), default=False),
+                "payment_required": _as_bool(_firestore_first_field_value(fields, ["paymentRequired"]), default=True),
+                "booking_start": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["bookingStartTime", "startTime", "bookingStart"])),
+                "booking_end": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["bookingEndTime", "endTime", "bookingEnd"])),
+                "booking_created": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["bookingCreatedAt", "createdAt"])),
+                "cancelled_at": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["cancelledAt", "canceledAt"])),
+                "entry_time": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["entryTime"])),
+                "exit_time": _parse_firestore_timestamp(_firestore_first_field_value(fields, ["exitTime"])),
+            }
+            if booking["parking_spot_id"] != parking_spot_id or not booking["vehicle_number"]:
+                return None
+            return booking
+
+        primary_status, primary_docs, primary_error = await _run_booking_query(confirmed_only_query)
+        if primary_status != 200:
+            print(
+                f"Booking query failed for {parking_spot_id} (status+spot): "
+                f"{primary_status} {primary_error}"
+            )
+            # Rules or access issue: avoid hammering Firestore every cycle.
+            if primary_status == 403:
+                parking_booking_cache[parking_spot_id] = {
+                    "fetched_at": now_ts,
+                    "bookings": [],
+                    "backoff_until": now_ts + BOOKING_PERMISSION_DENIED_BACKOFF_SECONDS,
+                }
+                parking_booking_lookup_state[parking_spot_id] = False
+                return cached.get("bookings", []) if cached else [], False
+
+        for doc in primary_docs:
+            booking = _parse_booking_doc(doc)
+            if booking:
+                bookings.append(booking)
+
+        # Fallback: some environments store mixed-case status or alternate field names.
+        # If strict query returned nothing, try parking-only query and keep only confirmed records in Python.
+        if primary_status == 200 and not bookings:
+            fallback_status, fallback_docs, fallback_error = await _run_booking_query(fallback_by_parking_query)
+            if fallback_status != 200:
+                print(
+                    f"Booking fallback query failed for {parking_spot_id} (spot only): "
+                    f"{fallback_status} {fallback_error}"
+                )
+                parking_booking_lookup_state[parking_spot_id] = False
+                return cached.get("bookings", []) if cached else [], False
+            else:
+                for doc in fallback_docs:
+                    booking = _parse_booking_doc(doc)
+                    if booking:
+                        bookings.append(booking)
+
+        lookup_available = True
+
+    except Exception as e:
+        print(f"Booking fetch error for parking {parking_spot_id}: {type(e).__name__}: {e!r}")
+        _set_firebase_backoff("booking_fetch", parking_spot_id, BOOKING_FETCH_ERROR_BACKOFF_SECONDS, now_ts)
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        parking_booking_lookup_state[parking_spot_id] = False
+        return cached.get("bookings", []) if cached else [], False
+
+    plate_index: Dict[str, List[dict]] = {}
+    for booking in bookings:
+        plate_key = normalize_indian_plate_text(booking.get("vehicle_number", ""))
+        if not plate_key:
+            continue
+        plate_index.setdefault(plate_key, []).append(booking)
+
+    parking_booking_cache[parking_spot_id] = {"fetched_at": now_ts, "bookings": bookings}
+    parking_booking_plate_index_cache[parking_spot_id] = {
+        "fetched_at": now_ts,
+        "by_plate": plate_index,
+    }
+    parking_booking_lookup_state[parking_spot_id] = lookup_available
+    return bookings, lookup_available
+
+
+def _ensure_booking_refresh_for_parking(parking_spot_id: str) -> None:
+    """Refresh bookings in background if there isn't already an active refresh."""
+    if not parking_spot_id:
+        return
+    if _is_global_firebase_network_backoff_active(time.time()):
+        return
+    existing = booking_refresh_tasks.get(parking_spot_id)
+    if existing and not existing.done():
+        return
+
+    task = asyncio.create_task(fetch_confirmed_bookings_for_parking(parking_spot_id))
+    booking_refresh_tasks[parking_spot_id] = task
+
+    def _done(done_task: asyncio.Task) -> None:
+        booking_refresh_tasks.pop(parking_spot_id, None)
+        try:
+            done_task.result()
+        except Exception as e:
+            print(f"Booking refresh task error for {parking_spot_id}: {e}")
+
+    task.add_done_callback(_done)
+
+
+def _resolve_booking_map_from_cache(parking_spot_id: str, detected_plates: List[dict]) -> Dict[str, dict]:
+    """Resolve booking decisions using current cache only (non-blocking)."""
+    normalized_plates = []
+    for plate_info in detected_plates:
+        plate = normalize_indian_plate_text(plate_info.get("plate_number", ""))
+        if plate:
+            normalized_plates.append(plate)
+
+    if not normalized_plates:
+        return {}
+
+    now_utc = datetime.now(timezone.utc)
+    now_ts = time.time()
+    cached = parking_booking_cache.get(parking_spot_id, {})
+    cached_bookings: List[dict] = list(cached.get("bookings", []) or [])
+    cache_age = now_ts - float(cached.get("fetched_at", 0.0) or 0.0)
+    cache_is_fresh = bool(cached) and (cache_age < BOOKING_CACHE_TTL_SECONDS)
+    lookup_available = bool(parking_booking_lookup_state.get(parking_spot_id, False))
+
+    if not cache_is_fresh:
+        _ensure_booking_refresh_for_parking(parking_spot_id)
+
+    if not lookup_available:
+        return {
+            plate: {"authorized": False, "pending": True, "reason": "booking_lookup_unavailable", "booking_id": ""}
+            for plate in set(normalized_plates)
+        }
+
+    index_cache = parking_booking_plate_index_cache.get(parking_spot_id, {})
+    booking_by_plate: Dict[str, List[dict]] = dict(index_cache.get("by_plate", {}) or {})
+    if not booking_by_plate and cached_bookings:
+        for booking in cached_bookings:
+            booking_plate = normalize_indian_plate_text(booking.get("vehicle_number", ""))
+            if not booking_plate:
+                continue
+            booking_by_plate.setdefault(booking_plate, []).append(booking)
+
+    result: Dict[str, dict] = {}
+    for plate in set(normalized_plates):
+        candidates = booking_by_plate.get(plate, [])
+        if not candidates:
+            result[plate] = {"authorized": False, "reason": "no_confirmed_booking_for_parking", "booking_id": ""}
+            continue
+
+        active_booking = None
+        last_reason = "booking_not_active"
+        for booking in candidates:
+            is_active, reason = _booking_is_active_now(booking, now_utc)
+            if is_active:
+                active_booking = booking
+                break
+            last_reason = reason
+
+        if active_booking:
+            result[plate] = {
+                "authorized": True,
+                "reason": "confirmed_active",
+                "booking_id": active_booking.get("id", ""),
+            }
+        else:
+            result[plate] = {
+                "authorized": False,
+                "reason": last_reason,
+                "booking_id": "",
+            }
+
+    return result
+
+
+async def evaluate_detected_plates_booking(parking_spot_id: str, detected_plates: List[dict]) -> Dict[str, dict]:
+    """
+    For all detected plates in current frame, return booking authorization map.
+    """
+    normalized_plates = []
+    for plate_info in detected_plates:
+        plate = normalize_indian_plate_text(plate_info.get("plate_number", ""))
+        if plate:
+            normalized_plates.append(plate)
+
+    if not normalized_plates:
+        return {}
+
+    now_utc = datetime.now(timezone.utc)
+    now_ts = time.time()
+
+    cached = parking_booking_cache.get(parking_spot_id, {})
+    cached_bookings: List[dict] = list(cached.get("bookings", []) or [])
+    cache_age = now_ts - float(cached.get("fetched_at", 0.0) or 0.0)
+    cache_is_fresh = bool(cached) and (cache_age < BOOKING_CACHE_TTL_SECONDS)
+    lookup_available = bool(parking_booking_lookup_state.get(parking_spot_id, False))
+
+    if not cache_is_fresh:
+        if cached_bookings:
+            # Use stale cache immediately and refresh in background (fast path).
+            _ensure_booking_refresh_for_parking(parking_spot_id)
+        else:
+            # First-time lookup: wait once to establish baseline booking state.
+            cached_bookings, lookup_available = await fetch_confirmed_bookings_for_parking(parking_spot_id)
+
+    if not lookup_available:
+        # Booking lookup unavailable: keep detections pending (do not mark booked/unbooked yet).
+        return {
+            plate: {"authorized": False, "pending": True, "reason": "booking_lookup_unavailable", "booking_id": ""}
+            for plate in set(normalized_plates)
+        }
+
+    index_cache = parking_booking_plate_index_cache.get(parking_spot_id, {})
+    booking_by_plate: Dict[str, List[dict]] = dict(index_cache.get("by_plate", {}) or {})
+    if not booking_by_plate and cached_bookings:
+        for booking in cached_bookings:
+            booking_plate = normalize_indian_plate_text(booking.get("vehicle_number", ""))
+            if not booking_plate:
+                continue
+            booking_by_plate.setdefault(booking_plate, []).append(booking)
+
+    result: Dict[str, dict] = {}
+    for plate in set(normalized_plates):
+        candidates = booking_by_plate.get(plate, [])
+        if not candidates:
+            result[plate] = {"authorized": False, "reason": "no_confirmed_booking_for_parking", "booking_id": ""}
+            continue
+
+        active_booking = None
+        last_reason = "booking_not_active"
+        for booking in candidates:
+            is_active, reason = _booking_is_active_now(booking, now_utc)
+            if is_active:
+                active_booking = booking
+                break
+            last_reason = reason
+
+        if active_booking:
+            result[plate] = {
+                "authorized": True,
+                "reason": "confirmed_active",
+                "booking_id": active_booking.get("id", ""),
+            }
+        else:
+            result[plate] = {
+                "authorized": False,
+                "reason": last_reason,
+                "booking_id": "",
+            }
+
+    return result
+
+
+def _unbooked_key(parking_spot_id: str, plate_number: str) -> str:
+    return f"{parking_spot_id}:{plate_number}"
+
+
+def _clear_unbooked_plate_state(parking_spot_id: str, plate_number: str) -> None:
+    key = _unbooked_key(parking_spot_id, plate_number)
+    unbooked_plate_tracker.pop(key, None)
+
+
+def _cleanup_unbooked_tracker(now_ts: float) -> None:
+    stale_keys = [
+        key
+        for key, rec in unbooked_plate_tracker.items()
+        if (now_ts - float(rec.get("last_seen", 0.0))) > UNBOOKED_TRACK_TTL_SECONDS
+    ]
+    for key in stale_keys:
+        unbooked_plate_tracker.pop(key, None)
+
+
+def _should_report_unbooked_plate(
+    parking_spot_id: str,
+    plate_number: str,
+    now_ts: float,
+    confidence: float = 0.0
+) -> bool:
+    """
+    Return True only when the same unbooked plate is seen in consecutive cycles
+    and cooldown has elapsed.
+    """
+    if float(confidence or 0.0) < UNBOOKED_MIN_CONFIDENCE:
+        return False
+
+    _cleanup_unbooked_tracker(now_ts)
+    key = _unbooked_key(parking_spot_id, plate_number)
+    rec = unbooked_plate_tracker.get(key)
+    if rec:
+        rec["count"] = int(rec.get("count", 0)) + 1
+        rec["last_seen"] = now_ts
+    else:
+        rec = {"count": 1, "last_seen": now_ts}
+    unbooked_plate_tracker[key] = rec
+
+    if int(rec.get("count", 0)) < UNBOOKED_CONFIRM_FRAMES:
+        return False
+
+    last_saved = float(unbooked_violation_cooldown.get(key, 0.0))
+    if (now_ts - last_saved) < UNBOOKED_VIOLATION_COOLDOWN_SECONDS:
+        return False
+
+    unbooked_violation_cooldown[key] = now_ts
+    rec["count"] = 0
+    return True
+
+
+def _plate_detection_index(detections: List[dict]) -> Dict[str, dict]:
+    """Map normalized plate to strongest detection in the current frame."""
+    index: Dict[str, dict] = {}
+    for det in detections:
+        plate = normalize_indian_plate_text(det.get("plate", ""))
+        if not plate:
+            continue
+        score = float(det.get("plate_confidence", 0.0) or 0.0)
+        prev = index.get(plate)
+        prev_score = float(prev.get("plate_confidence", 0.0) or 0.0) if prev else -1.0
+        if score >= prev_score:
+            index[plate] = det
+    return index
+
+
+def detect_plate_from_vehicle_roi(frame: np.ndarray, bbox_xyxy: List[int], quick_mode: bool = False) -> tuple[str, float]:
+    """
+    OCR fallback for toy/dummy vehicle setups:
+    scan multiple sub-ROIs and preprocessing variants inside vehicle bbox.
+    """
+    if (
+        frame is None
+        or frame.size == 0
+        or not bbox_xyxy
+        or len(bbox_xyxy) != 4
+        or anpr_pipeline is None
+        or not hasattr(anpr_pipeline, "ocr_engine")
+    ):
+        return "", 0.0
+
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = map(int, bbox_xyxy)
+    x1 = max(0, min(x1, w - 1))
+    y1 = max(0, min(y1, h - 1))
+    x2 = max(0, min(x2, w - 1))
+    y2 = max(0, min(y2, h - 1))
+    if x2 <= x1 or y2 <= y1:
+        return "", 0.0
+
+    # Expand ROI to include pasted paper labels that may sit outside strict plate region.
+    pad_x = max(4, int((x2 - x1) * 0.10))
+    pad_y = max(4, int((y2 - y1) * 0.10))
+    rx1 = max(0, x1 - pad_x)
+    ry1 = max(0, y1 - pad_y)
+    rx2 = min(w, x2 + pad_x)
+    ry2 = min(h, y2 + pad_y)
+    vehicle_roi = frame[ry1:ry2, rx1:rx2]
+    if vehicle_roi.size == 0:
+        return "", 0.0
+
+    vh, vw = vehicle_roi.shape[:2]
+    rois = [vehicle_roi]
+    if vh > 24 and vw > 24:
+        rois.append(vehicle_roi[int(vh * 0.45):, :])
+        rois.append(vehicle_roi[int(vh * 0.30):int(vh * 0.90), int(vw * 0.05):int(vw * 0.95)])
+
+    ocr_engine = anpr_pipeline.ocr_engine
+    if not ocr_engine.paddle_reader and not ocr_engine.easy_reader:
+        return "", 0.0
+
+    best_plate = ""
+    best_score = 0.0
+    best_conf = 0.0
+
+    def score_candidate(raw_text: str, conf: float):
+        nonlocal best_plate, best_score, best_conf
+        normalized = normalize_indian_plate_text(raw_text)
+        if not normalized:
+            return
+
+        score = float(conf)
+        if INDIAN_STANDARD_PLATE_RE.match(normalized):
+            score += 0.20
+        if len(normalized) == 10:
+            score += 0.08
+
+        if score > best_score:
+            best_score = score
+            best_conf = float(conf)
+            best_plate = normalized
+
+    # Fewer variants in quick mode for higher throughput.
+    if quick_mode and len(rois) > 2:
+        rois = rois[:2]
+
+    for roi in rois:
+        if roi is None or roi.size == 0:
+            continue
+
+        # Upscale helps OCR on small labels.
+        rh, rw = roi.shape[:2]
+        scale = max(1.0, min(2.2, 220.0 / max(1, rh)))
+        resized = cv2.resize(roi, (max(1, int(rw * scale)), max(1, int(rh * scale))), interpolation=cv2.INTER_CUBIC)
+
+        gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY) if len(resized.shape) == 3 else resized
+        gray = cv2.bilateralFilter(gray, 7, 40, 40)
+        _, thr = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thr_inv = cv2.bitwise_not(thr)
+        variants = [resized, gray, thr, thr_inv]
+        if not quick_mode:
+            adap = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+            variants.append(adap)
+
+        for var in variants:
+            try:
+                if ocr_engine.paddle_reader:
+                    for t, c in ocr_engine.read_paddle(var):
+                        score_candidate(t, c)
+                if ocr_engine.easy_reader:
+                    for t, c in ocr_engine.read_easy(var):
+                        score_candidate(t, c)
+                # Ensemble pass is accurate but expensive - keep it for deeper mode.
+                if not quick_mode:
+                    t_ens, c_ens = ocr_engine.ensemble_read(var)
+                    if t_ens:
+                        score_candidate(t_ens, c_ens)
+            except Exception:
+                continue
+
+            # Early exit on very strong confidence.
+            if best_score >= 1.05:
+                return best_plate, min(0.99, best_conf)
+
+    return best_plate, min(0.99, best_conf)
+
+
 def frame_to_data_uri(frame: np.ndarray, quality: int = WEBSOCKET_JPEG_QUALITY) -> str:
     """Encode frame to compact data URI for dashboard image snapshots."""
     if frame is None or frame.size == 0:
@@ -815,14 +1821,14 @@ def frame_to_data_uri(frame: np.ndarray, quality: int = WEBSOCKET_JPEG_QUALITY) 
         encode_frame = cv2.resize(frame, (MAX_TRANSMIT_WIDTH, new_h), interpolation=cv2.INTER_AREA)
 
     ok, buffer = cv2.imencode(
-        ".jpg",
+        ".webp",
         encode_frame,
-        [cv2.IMWRITE_JPEG_QUALITY, quality, cv2.IMWRITE_JPEG_OPTIMIZE, 1],
+        [cv2.IMWRITE_WEBP_QUALITY, quality],
     )
     if not ok:
         return ""
 
-    return f"data:image/jpeg;base64,{base64.b64encode(buffer).decode('utf-8')}"
+    return f"data:image/webp;base64,{base64.b64encode(buffer).decode('utf-8')}"
 
 
 def encode_preview_frame(frame: np.ndarray, quality: int = LIVE_PREVIEW_JPEG_QUALITY) -> bytes:
@@ -858,6 +1864,15 @@ def draw_detection_overlay_for_preview(frame: np.ndarray, detections: List[dict]
     preview = frame.copy()
     h, w = preview.shape[:2]
 
+    def vehicle_label(v_type: str) -> str:
+        return {
+            "car": "CAR",
+            "motorcycle": "BIKE",
+            "bus": "BUS",
+            "truck": "TRUCK",
+            "bicycle": "CYCLE",
+        }.get(str(v_type).lower(), str(v_type).upper())
+
     for det in detections:
         bbox = det.get("bbox") or [0, 0, 0, 0]
         if len(bbox) != 4:
@@ -878,17 +1893,40 @@ def draw_detection_overlay_for_preview(frame: np.ndarray, detections: List[dict]
             color_bgr = (0, 255, 0)
 
         confidence = int(float(det.get("confidence", 0.0)) * 100)
-        vehicle_type = str(det.get("type", "car")).upper()
+        vehicle_type = vehicle_label(det.get("type", "car"))
+        booking_check_pending = bool(det.get("booking_check_pending", False))
+        booking_authorized = det.get("booking_authorized", True)
+        if booking_check_pending:
+            booking_authorized = True
+            color_bgr = (0, 255, 0)
         label = f"{vehicle_type} {confidence}%"
+        plate_text = str(det.get("plate") or det.get("plate_number") or "").strip()
+        if plate_text:
+            label = f"{plate_text[:14]} | {vehicle_type} {confidence}%"
+            if booking_check_pending:
+                label = f"{plate_text[:14]} | CHECKING"
+            elif booking_authorized is False:
+                label = f"{plate_text[:14]} | NO BOOKING"
+        elif booking_check_pending:
+            label = f"CHECKING | {vehicle_type} {confidence}%"
+        elif booking_authorized is False:
+            label = f"NO BOOKING | {vehicle_type} {confidence}%"
+
+        if booking_authorized is False:
+            color_bgr = (0, 255, 0)
 
         cv2.rectangle(preview, (x1, y1), (x2, y2), color_bgr, 2)
+        (lw, lh), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
+        tag_y1 = max(0, y1 - lh - 10)
+        cv2.rectangle(preview, (x1, tag_y1), (x1 + lw + 10, y1), (20, 20, 20), -1)
+        cv2.rectangle(preview, (x1, tag_y1), (x1 + lw + 10, y1), color_bgr, 1)
         cv2.putText(
             preview,
             label,
-            (x1, max(20, y1 - 6)),
+            (x1 + 5, y1 - 5),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5,
-            color_bgr,
+            (240, 240, 240),
             2,
         )
 
@@ -981,6 +2019,7 @@ STABLE_COUNT_THRESHOLD = 3  # Keep at 3 for good balance
 # Minimum time between captures (2 minutes = 120 seconds)
 MIN_CAPTURE_INTERVAL = 30
 ENTRY_OVERFLOW_LATCH_SECONDS = 8
+VIOLATION_REQUIRE_NEW_ENTRY = os.getenv("CITYFLUX_VIOLATION_REQUIRE_NEW_ENTRY", "0").strip() == "1"
 
 
 def _is_same_vehicle_detection(det_a: dict, det_b: dict) -> bool:
@@ -1062,7 +2101,7 @@ async def check_and_handle_violation(
     if len(stable_count_tracker[target_id]) > STABLE_COUNT_THRESHOLD:
         stable_count_tracker[target_id].pop(0)
     
-    # ✅ FIX: Check if MAJORITY of recent readings are over capacity
+    # âœ… FIX: Check if MAJORITY of recent readings are over capacity
     # (Not all readings need exact same count, just need to be positive)
     # Initialize tracker for this parking FIRST
     if target_id not in violation_tracker:
@@ -1082,7 +2121,8 @@ async def check_and_handle_violation(
     previous_detections = tracker.get("prev_detections", [])
     new_entries = _find_new_vehicle_entries(previous_detections, detections)
 
-    # Start violation only when a newly entered vehicle causes overflow.
+    # Start violation when overflow is stable.
+    # Optional stricter mode requires a newly entered vehicle to trigger overflow.
     has_new_overflow_entry = (vehicle_count > total_slots) and (len(new_entries) > 0)
     if has_new_overflow_entry:
         tracker["violator_bbox"] = (new_entries[0].get("bbox") or None)
@@ -1097,7 +2137,7 @@ async def check_and_handle_violation(
         
         # DEBUG: Show detection stability
         if tracker.get("first_over_time") is None and is_stable_over:
-            print(f"📊 Detection history: {stable_count_tracker[target_id]} → Stable over: {is_stable_over}")
+            print(f"ðŸ“Š Detection history: {stable_count_tracker[target_id]} â†’ Stable over: {is_stable_over}")
         
     # Calculate average over_count for more stable value
     if is_stable_over:
@@ -1108,7 +2148,8 @@ async def check_and_handle_violation(
         # VIOLATION: More vehicles than slots
         
         if tracker["first_over_time"] is None:
-            if not (has_new_overflow_entry or entry_latched):
+            can_start_timer = (has_new_overflow_entry or entry_latched) if VIOLATION_REQUIRE_NEW_ENTRY else True
+            if not can_start_timer:
                 tracker["prev_detections"] = detections
                 tracker["was_over_capacity"] = vehicle_count > total_slots
                 return
@@ -1120,7 +2161,7 @@ async def check_and_handle_violation(
             next_allowed_in = 0
             if tracker["last_violation_time"] > 0:
                 next_allowed_in = max(0, int(MIN_CAPTURE_INTERVAL - (current_time - tracker["last_violation_time"])))
-            print(f"\n🚨 [{target_name}] VIOLATION STARTED! Over by {over_count} vehicles")
+            print(f"\nðŸš¨ [{target_name}] VIOLATION STARTED! Over by {over_count} vehicles")
             print(f"   Grace period: {VIOLATION_GRACE_PERIOD} seconds | Next capture allowed in: {next_allowed_in}s\n")
             print(f"   [DEBUG] first_over_time set to {tracker['first_over_time']} (current_time: {current_time})")
             
@@ -1133,7 +2174,7 @@ async def check_and_handle_violation(
                 "total_slots": total_slots,
                 "over_count": over_count,
                 "grace_remaining": VIOLATION_GRACE_PERIOD,
-                "message": f"Parking over capacity by {over_count}! 10 seconds to remove vehicles.",
+                "message": f"Parking over capacity by {over_count}! {VIOLATION_GRACE_PERIOD} seconds to remove vehicles.",
                 "timestamp": datetime.now().isoformat()
             }
             
@@ -1147,18 +2188,17 @@ async def check_and_handle_violation(
             # Already tracking overcapacity
             elapsed = current_time - tracker["first_over_time"]
             grace_remaining = max(0, VIOLATION_GRACE_PERIOD - elapsed)
+            time_since_last = current_time - tracker["last_violation_time"]
             
             print(f"   [DEBUG] Elapsed since over-capacity: {elapsed:.2f}s (grace remaining: {grace_remaining:.2f}s)")
             print(f"   [DEBUG] Time since last violation: {time_since_last:.2f}s (min interval: {MIN_CAPTURE_INTERVAL}s)")
             if elapsed >= VIOLATION_GRACE_PERIOD:
                 # Grace period expired - CHECK IF WE CAN CAPTURE
                 
-                time_since_last = current_time - tracker["last_violation_time"]
-                
                 # MAJOR FIX: Minimum 2 minutes (120s) between captures
                 if time_since_last >= MIN_CAPTURE_INTERVAL:
                     print(f"   [DEBUG] Grace expired and min interval passed. Proceeding to capture violation.")
-                    print(f"\n📸 [{target_name}] CAPTURING VIOLATION! Over by {over_count} vehicles")
+                    print(f"\nðŸ“¸ [{target_name}] CAPTURING VIOLATION! Over by {over_count} vehicles")
                     
                     # Capture evidence
                     success = await save_violation_to_firebase(
@@ -1183,12 +2223,10 @@ async def check_and_handle_violation(
                         # DON'T reset timer - let it stay in violation state
                         # Only reset when actually back to normal capacity
                         
-                        print(f"✅ Violation #{tracker['violation_count']} saved!")
+                        print(f"âœ… Violation #{tracker['violation_count']} saved!")
                         print(f"   Next capture allowed in: {MIN_CAPTURE_INTERVAL} seconds\n")
-                    else:
-                        print(f"   [DEBUG] Violation NOT saved (save_violation_to_firebase returned False)")
-                        
-                        # Send violation alert to dashboard (ONLY ONCE when captured)
+
+                        # Send violation alert to dashboard after successful capture.
                         violation_alert = {
                             "type": "violation_captured",
                             "target_id": target_id,
@@ -1197,7 +2235,7 @@ async def check_and_handle_violation(
                             "total_slots": total_slots,
                             "over_count": over_count,
                             "violation_number": tracker["violation_count"],
-                            "message": f"🚨 VIOLATION: {over_count} extra vehicles captured!",
+                            "message": f"ðŸš¨ VIOLATION: {over_count} extra vehicles captured!",
                             "timestamp": datetime.now().isoformat()
                         }
                         
@@ -1206,6 +2244,8 @@ async def check_and_handle_violation(
                                 await dashboard.send_json(violation_alert)
                             except:
                                 pass
+                    else:
+                        print(f"   [DEBUG] Violation NOT saved (save_violation_to_firebase returned False)")
                     # Prevent rapid repeated capture attempts when persistence fails.
                     tracker["last_violation_time"] = current_time
                 else:
@@ -1213,12 +2253,12 @@ async def check_and_handle_violation(
                     # Too soon to capture again - just log silently (only once per minute)
                     if int(time_since_last) % 60 == 0 and int(time_since_last) > 0:
                         wait_time = int(MIN_CAPTURE_INTERVAL - time_since_last)
-                        print(f"⏳ [{target_name}] Still over capacity. Next capture in {wait_time}s")
+                        print(f"â³ [{target_name}] Still over capacity. Next capture in {wait_time}s")
             
             elif not tracker["warning_sent"] and elapsed >= 5:
                 # 5 second warning (halfway point) - SEND ONLY ONCE
                 tracker["warning_sent"] = True
-                print(f"⏰ [{target_name}] 5 seconds remaining!")
+                print(f"â° [{target_name}] 5 seconds remaining!")
                 
                 warning_data = {
                     "type": "violation_warning",
@@ -1226,7 +2266,7 @@ async def check_and_handle_violation(
                     "target_name": target_name,
                     "over_count": over_count,
                     "grace_remaining": int(grace_remaining),
-                    "message": f"⏰ 5 seconds remaining! {over_count} vehicles must leave.",
+                    "message": f"â° 5 seconds remaining! {over_count} vehicles must leave.",
                     "timestamp": datetime.now().isoformat()
                 }
                 
@@ -1238,7 +2278,7 @@ async def check_and_handle_violation(
     
     else:
         # Within capacity OR not stable - reset tracker
-        # ✅ FIX: Check if MAJORITY of readings are under/at capacity
+        # âœ… FIX: Check if MAJORITY of readings are under/at capacity
         is_stable_under = False
         if len(stable_count_tracker[target_id]) >= STABLE_COUNT_THRESHOLD:
             under_readings = sum(1 for x in stable_count_tracker[target_id] if x <= 0)
@@ -1246,7 +2286,7 @@ async def check_and_handle_violation(
             is_stable_under = under_readings >= 2
         
         if is_stable_under and tracker["first_over_time"] is not None:
-            print(f"\n✅ [{target_name}] VIOLATION CLEARED - Back within capacity!\n")
+            print(f"\nâœ… [{target_name}] VIOLATION CLEARED - Back within capacity!\n")
             tracker["first_over_time"] = None
             tracker["warning_sent"] = False
             tracker["violator_bbox"] = None
@@ -1259,7 +2299,7 @@ async def check_and_handle_violation(
                 "target_name": target_name,
                 "vehicle_count": vehicle_count,
                 "total_slots": total_slots,
-                "message": "✅ Parking within capacity",
+                "message": "âœ… Parking within capacity",
                 "timestamp": datetime.now().isoformat()
             }
             
@@ -1286,6 +2326,10 @@ async def save_violation_to_firebase(
     violator_bbox: Optional[List[int]] = None,
 ):
     """Save parking violation with evidence to Firebase"""
+    now_ts = time.time()
+    if _is_global_firebase_network_backoff_active(now_ts):
+        return False
+
     try:
         captured_at = datetime.now()
 
@@ -1410,7 +2454,7 @@ async def save_violation_to_firebase(
         )
         frame_base64 = base64.b64encode(image_bytes).decode('utf-8')
         if not storage_info:
-            print("⚠️ Storage upload failed; saving violation with inline evidence_image fallback.")
+            print("âš ï¸ Storage upload failed; saving violation with inline evidence_image fallback.")
         
         # Build violation document
         violation_data = {
@@ -1445,7 +2489,7 @@ async def save_violation_to_firebase(
         
         # Save to Firestore
         url = f"{FIRESTORE_URL}/parking-camera-violation?key={FIREBASE_CONFIG['apiKey']}"
-        print(f"📤 Saving violation to Firebase...")
+        print(f"ðŸ“¤ Saving violation to Firebase...")
         print(f"   URL: {url}")
         print(f"   Data: vehicle_count={vehicle_count}, over_count={over_count}")
         
@@ -1453,18 +2497,168 @@ async def save_violation_to_firebase(
             response = await client.post(url, json=violation_data)
             
             if response.status_code in [200, 201]:
-                print(f"✅ VIOLATION SAVED TO FIREBASE! {target_name} ({over_count} over)")
+                print(f"âœ… VIOLATION SAVED TO FIREBASE! {target_name} ({over_count} over)")
                 print(f"   Response: {response.status_code}")
                 return True
             else:
-                print(f"❌ Failed to save violation: {response.status_code}")
+                print(f"âŒ Failed to save violation: {response.status_code}")
                 print(f"   Error: {response.text[:500]}")
                 return False
                 
     except Exception as e:
-        print(f"❌ Error saving violation: {e}")
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        print(f"âŒ Error saving violation: {e}")
         import traceback
         traceback.print_exc()
+        return False
+
+
+async def save_unbooked_vehicle_violation_to_firebase(
+    camera_id: str,
+    target_id: str,
+    target_name: str,
+    plate_number: str,
+    reason: str,
+    frame: np.ndarray,
+    detection: Optional[dict] = None,
+    booking_check: Optional[dict] = None,
+) -> bool:
+    """Save parking-camera violation when detected plate has no active confirmed booking."""
+    now_ts = time.time()
+    if _is_global_firebase_network_backoff_active(now_ts):
+        return False
+    if _is_firebase_backoff_active("unbooked_violation", target_id, now_ts):
+        return False
+
+    try:
+        normalized_plate = normalize_indian_plate_text(plate_number)
+        if not normalized_plate:
+            return False
+
+        captured_at = datetime.now()
+        if frame is not None and getattr(frame, "size", 0) > 0:
+            evidence_frame = frame.copy()
+        else:
+            evidence_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        bbox = (detection or {}).get("bbox") if detection else None
+        vehicle_type = str((detection or {}).get("type") or "car")
+        det_conf = float((detection or {}).get("confidence", 0.0) or 0.0)
+        if bbox and len(bbox) == 4:
+            x1, y1, x2, y2 = map(int, bbox)
+            cv2.rectangle(evidence_frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+            cv2.putText(
+                evidence_frame,
+                f"{normalized_plate} | NO BOOKING",
+                (x1, max(22, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (0, 0, 255),
+                2,
+            )
+
+        header = evidence_frame.copy()
+        cv2.rectangle(header, (0, 0), (evidence_frame.shape[1], 86), (30, 30, 30), -1)
+        evidence_frame = cv2.addWeighted(evidence_frame, 0.8, header, 0.2, 0)
+        cv2.putText(
+            evidence_frame,
+            "UNBOOKED VEHICLE VIOLATION",
+            (18, 34),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            (0, 0, 255),
+            2,
+        )
+        cv2.putText(
+            evidence_frame,
+            f"Plate: {normalized_plate} | Parking: {target_name[:30]}",
+            (18, 58),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            (255, 255, 255),
+            2,
+        )
+        cv2.putText(
+            evidence_frame,
+            captured_at.strftime("%Y-%m-%d %H:%M:%S"),
+            (18, 80),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (210, 210, 210),
+            1,
+        )
+
+        ok, buffer = cv2.imencode(".jpg", evidence_frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            return False
+        image_bytes = buffer.tobytes()
+
+        storage_info = await upload_violation_image_to_storage(
+            image_bytes=image_bytes,
+            camera_id=camera_id,
+            target_id=target_id,
+            captured_at=captured_at,
+        )
+        frame_base64 = base64.b64encode(image_bytes).decode("utf-8")
+        booking_id = str((booking_check or {}).get("booking_id") or "")
+
+        violation_payload = {
+            "fields": {
+                "type": {"stringValue": "unbooked_vehicle_violation"},
+                "violation_category": {"stringValue": "booking_validation"},
+                "camera_id": {"stringValue": camera_id},
+                "parking_id": {"stringValue": target_id},
+                "parking_name": {"stringValue": target_name},
+                "plate_number": {"stringValue": normalized_plate},
+                "vehicle_type": {"stringValue": vehicle_type},
+                "detection_confidence": {"doubleValue": det_conf},
+                "booking_status": {"stringValue": "UNAUTHORIZED"},
+                "violation_reason": {"stringValue": str(reason or "no_confirmed_booking_for_parking")},
+                "booking_id": {"stringValue": booking_id},
+                # Keep these fields for compatibility with existing violation list parsing.
+                "vehicle_count": {"integerValue": "0"},
+                "total_slots": {"integerValue": "0"},
+                "over_count": {"integerValue": "0"},
+                "timestamp": {"stringValue": captured_at.isoformat()},
+                "date": {"stringValue": captured_at.strftime("%Y-%m-%d")},
+                "time": {"stringValue": captured_at.strftime("%H:%M:%S")},
+                "status": {"stringValue": "pending"},
+                "detected_plates": {"stringValue": json.dumps([{
+                    "plate_number": normalized_plate,
+                    "confidence": round(det_conf * 100, 1),
+                    "vehicle_type": vehicle_type,
+                    "authorized": False,
+                    "reason": reason,
+                }])},
+                "vehicle_details": {"stringValue": json.dumps([{
+                    "type": vehicle_type,
+                    "confidence": round(det_conf * 100, 1),
+                    "is_extra": False,
+                    "booking_authorized": False,
+                }])},
+                "evidence_image": {"stringValue": storage_info["download_url"] if storage_info else f"data:image/jpeg;base64,{frame_base64}"},
+                "evidence_image_source": {"stringValue": "firebase_storage" if storage_info else "inline_base64_fallback"},
+                "evidence_storage_bucket": {"stringValue": storage_info["bucket"] if storage_info else ""},
+                "evidence_storage_path": {"stringValue": storage_info["path"] if storage_info else ""},
+            }
+        }
+
+        url = f"{FIRESTORE_URL}/parking-camera-violation?key={FIREBASE_CONFIG['apiKey']}"
+        async with httpx.AsyncClient(timeout=UNBOOKED_VIOLATION_POST_TIMEOUT_SECONDS) as client:
+            response = await client.post(url, json=violation_payload)
+            if response.status_code in [200, 201]:
+                print(f"ðŸš« Unbooked vehicle violation saved: {normalized_plate} @ {target_name}")
+                return True
+            _set_firebase_backoff("unbooked_violation", target_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+            print(f"âŒ Failed to save unbooked violation: {response.status_code} {response.text[:280]}")
+            return False
+
+    except Exception as e:
+        _set_firebase_backoff("unbooked_violation", target_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        print(f"âŒ Error saving unbooked vehicle violation: {type(e).__name__}: {e!r}")
         return False
 
 
@@ -1476,6 +2670,11 @@ async def upload_violation_image_to_storage(
 ) -> Optional[dict]:
     """Upload violation evidence image to Firebase Storage and return metadata."""
     if not image_bytes:
+        return None
+    now_ts = time.time()
+    if _is_global_firebase_network_backoff_active(now_ts):
+        return None
+    if _is_firebase_backoff_active("storage_upload", target_id, now_ts):
         return None
 
     # Match storage rules path shape: /violations/{violationId} (single path segment).
@@ -1500,7 +2699,7 @@ async def upload_violation_image_to_storage(
 
     last_error = ""
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=STORAGE_UPLOAD_TIMEOUT_SECONDS) as client:
             for bucket in candidate_buckets:
                 upload_url = (
                     f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o"
@@ -1523,7 +2722,7 @@ async def upload_violation_image_to_storage(
                             f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o/{encoded_name}?alt=media"
                         )
 
-                    print(f"✅ Violation image uploaded to Storage: {bucket}/{stored_name}")
+                    print(f"âœ… Violation image uploaded to Storage: {bucket}/{stored_name}")
                     return {"bucket": bucket, "path": stored_name, "download_url": download_url}
 
                 # Try next bucket only for bucket-not-found.
@@ -1532,18 +2731,23 @@ async def upload_violation_image_to_storage(
                     continue
 
                 if response.status_code in [401, 403]:
-                    print("❌ Storage auth denied. Set FIREBASE_STORAGE_AUTH_TOKEN or relax storage rules.")
+                    print("âŒ Storage auth denied. Set FIREBASE_STORAGE_AUTH_TOKEN or relax storage rules.")
                     print(f"   Bucket: {bucket}, Status: {response.status_code}, Error: {response.text[:300]}")
+                    _set_firebase_backoff("storage_upload", target_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
                     return None
 
                 last_error = f"{bucket}: {response.status_code} {response.text[:300]}"
 
-        print("❌ Failed to upload violation image to Storage for all buckets.")
+        print("âŒ Failed to upload violation image to Storage for all buckets.")
         if last_error:
             print(f"   Last error: {last_error}")
+        _set_firebase_backoff("storage_upload", target_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
         return None
     except Exception as e:
-        print(f"❌ Storage upload error: {e}")
+        _set_firebase_backoff("storage_upload", target_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        print(f"âŒ Storage upload error: {type(e).__name__}: {e!r}")
         return None
 
 
@@ -1553,17 +2757,17 @@ async def fetch_parking_areas():
     """Fetch parking areas from Firebase"""
     try:
         url = f"{FIRESTORE_URL}/parking?key={FIREBASE_CONFIG['apiKey']}"
-        print(f"🔥 Fetching from: {url}")
+        print(f"ðŸ”¥ Fetching from: {url}")
         
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url)
-            print(f"🔥 Response status: {response.status_code}")
+            print(f"ðŸ”¥ Response status: {response.status_code}")
             
             if response.status_code == 200:
                 data = response.json()
                 areas = []
                 documents = data.get("documents", [])
-                print(f"🔥 Found {len(documents)} documents")
+                print(f"ðŸ”¥ Found {len(documents)} documents")
                 
                 for doc in documents:
                     doc_id = doc["name"].split("/")[-1]
@@ -1581,14 +2785,14 @@ async def fetch_parking_areas():
                         "address": get_val(fields.get("address")) or ""
                     }
                     areas.append(area)
-                    print(f"  ✓ {area['name']} ({area['totalSlots']} slots)")
+                    print(f"  âœ“ {area['name']} ({area['totalSlots']} slots)")
                 
                 return areas
             else:
-                print(f"❌ Firebase returned status {response.status_code}")
+                print(f"âŒ Firebase returned status {response.status_code}")
                 print(f"Response: {response.text[:200]}")
     except Exception as e:
-        print(f"❌ Firebase fetch error: {e}")
+        print(f"âŒ Firebase fetch error: {e}")
         import traceback
         traceback.print_exc()
     
@@ -1628,8 +2832,33 @@ async def fetch_traffic_cameras():
     return []
 
 
+async def _prime_booking_sync_for_camera(camera_id: str, target_id: str):
+    """Warm booking cache in background so camera start API returns quickly."""
+    if not target_id:
+        return
+    try:
+        prefetched, lookup_ok = await fetch_confirmed_bookings_for_parking(target_id)
+        cam_info = webcam_manager.camera_info.get(camera_id)
+        if cam_info is not None:
+            cam_info["booking_sync_ready"] = bool(lookup_ok)
+            cam_info["booking_sync_last_try"] = time.time()
+            cam_info["booking_sync_booking_count"] = len(prefetched)
+        if lookup_ok:
+            print(f"Booking sync ready for {target_id}: {len(prefetched)} bookings loaded")
+        else:
+            print(f"Booking sync pending for {target_id}. Unbooked checks will wait for next retry.")
+    except Exception as e:
+        print(f"Initial booking sync failed for {target_id}: {e}")
+
+
 async def update_parking_in_firebase(parking_id: str, available: int, occupied: int, vehicle_counts: dict):
     """Update parking status in Firebase"""
+    now_ts = time.time()
+    if _is_global_firebase_network_backoff_active(now_ts):
+        return
+    if _is_firebase_backoff_active("parking_update", parking_id, now_ts):
+        return
+
     try:
         url = f"{FIRESTORE_URL}/parking/{parking_id}?key={FIREBASE_CONFIG['apiKey']}&updateMask.fieldPaths=availableSlots&updateMask.fieldPaths=occupiedSlots&updateMask.fieldPaths=lastUpdated&updateMask.fieldPaths=cameraSource"
         
@@ -1642,10 +2871,67 @@ async def update_parking_in_firebase(parking_id: str, available: int, occupied: 
             }
         }
         
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.patch(url, json=payload)
+        async with httpx.AsyncClient(timeout=PARKING_UPDATE_TIMEOUT_SECONDS) as client:
+            response = await client.patch(url, json=payload)
+            if response.status_code not in [200, 201]:
+                _set_firebase_backoff("parking_update", parking_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+                print(f"Firebase update error [{parking_id}]: HTTP {response.status_code} {response.text[:160]}")
     except Exception as e:
-        print(f"Firebase update error: {e}")
+        _set_firebase_backoff("parking_update", parking_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        print(f"Firebase update error [{parking_id}]: {type(e).__name__}: {e!r}")
+
+
+async def update_traffic_in_firebase(camera_id: str, vehicle_count: int, vehicle_counts: dict):
+    """Update traffic camera live count in Firebase."""
+    now_ts = time.time()
+    if _is_global_firebase_network_backoff_active(now_ts):
+        return
+    if _is_firebase_backoff_active("traffic_update", camera_id, now_ts):
+        return
+
+    cleaned_vehicle_counts = {}
+    for k, v in (vehicle_counts or {}).items():
+        try:
+            int_v = int(v or 0)
+        except Exception:
+            continue
+        if int_v > 0:
+            cleaned_vehicle_counts[str(k)] = {"integerValue": str(int_v)}
+
+    try:
+        url = (
+            f"{FIRESTORE_URL}/traffic-cameras/{quote(str(camera_id), safe='')}?key={FIREBASE_CONFIG['apiKey']}"
+            "&updateMask.fieldPaths=vehicleCount"
+            "&updateMask.fieldPaths=vehicleCounts"
+            "&updateMask.fieldPaths=counted"
+            "&updateMask.fieldPaths=detected"
+            "&updateMask.fieldPaths=lastUpdated"
+            "&updateMask.fieldPaths=cameraSource"
+        )
+
+        payload = {
+            "fields": {
+                "vehicleCount": {"integerValue": str(max(0, int(vehicle_count or 0)))},
+                "vehicleCounts": {"mapValue": {"fields": cleaned_vehicle_counts}},
+                "counted": {"integerValue": str(max(0, int(vehicle_count or 0)))},
+                "detected": {"integerValue": str(max(0, int(vehicle_count or 0)))},
+                "lastUpdated": {"stringValue": datetime.now().isoformat()},
+                "cameraSource": {"stringValue": "USB_WEBCAM"},
+            }
+        }
+
+        async with httpx.AsyncClient(timeout=TRAFFIC_UPDATE_TIMEOUT_SECONDS) as client:
+            response = await client.patch(url, json=payload)
+            if response.status_code not in [200, 201]:
+                _set_firebase_backoff("traffic_update", camera_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+                print(f"Firebase traffic update error [{camera_id}]: HTTP {response.status_code} {response.text[:160]}")
+    except Exception as e:
+        _set_firebase_backoff("traffic_update", camera_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+        if _is_network_timeout_error(e):
+            _set_global_firebase_network_backoff(FIREBASE_NETWORK_BACKOFF_SECONDS, now_ts)
+        print(f"Firebase traffic update error [{camera_id}]: {type(e).__name__}: {e!r}")
 
 
 async def save_plate_detection_to_firebase(camera_id: str, plate_text: str, confidence: float, 
@@ -1682,7 +2968,7 @@ async def save_plate_detection_to_firebase(camera_id: str, plate_text: str, conf
         async with httpx.AsyncClient(timeout=5.0) as client:
             response = await client.patch(url, json=payload)
             if response.status_code in [200, 201]:
-                print(f"🚗 Plate saved ({mode}): {plate_text} @ {location}")
+                print(f"ðŸš— Plate saved ({mode}): {plate_text} @ {location}")
     except Exception as e:
         print(f"Firebase plate save error: {e}")
 
@@ -1717,12 +3003,12 @@ async def list_active_cameras():
 async def get_parking_areas():
     """Get parking areas from Firebase"""
     try:
-        print("📍 Fetching parking areas...")
+        print("ðŸ“ Fetching parking areas...")
         areas = await fetch_parking_areas()
-        print(f"📍 Found {len(areas)} parking areas")
+        print(f"ðŸ“ Found {len(areas)} parking areas")
         return {"parking_areas": areas, "count": len(areas)}
     except Exception as e:
-        print(f"❌ Error in get_parking_areas: {e}")
+        print(f"âŒ Error in get_parking_areas: {e}")
         import traceback
         traceback.print_exc()
         return {"parking_areas": [], "count": 0, "error": str(e)}
@@ -1732,12 +3018,12 @@ async def get_parking_areas():
 async def get_traffic_cameras():
     """Get traffic cameras from Firebase"""
     try:
-        print("🚦 Fetching traffic cameras...")
+        print("ðŸš¦ Fetching traffic cameras...")
         cameras = await fetch_traffic_cameras()
-        print(f"🚦 Found {len(cameras)} traffic cameras")
+        print(f"ðŸš¦ Found {len(cameras)} traffic cameras")
         return {"cameras": cameras, "count": len(cameras)}
     except Exception as e:
-        print(f"❌ Error in get_traffic_cameras: {e}")
+        print(f"âŒ Error in get_traffic_cameras: {e}")
         return {"cameras": [], "count": 0, "error": str(e)}
 
 
@@ -1788,6 +3074,65 @@ async def server_status():
     }
 
 
+@app.get("/api/booking-health")
+async def booking_health(
+    target_id: str = Query(None, description="Optional parking area id to filter"),
+    camera_id: str = Query(None, description="Optional camera id to filter"),
+):
+    """Debug booking sync/cache/backoff health for parking cameras."""
+    now_ts = time.time()
+
+    all_entries = []
+    for cid, info in webcam_manager.camera_info.items():
+        if info.get("mode") != "parking":
+            continue
+
+        pid = str(info.get("target_id", "") or "")
+        if target_id and pid != target_id:
+            continue
+        if camera_id and cid != camera_id:
+            continue
+
+        cache = parking_booking_cache.get(pid, {}) if pid else {}
+        cache_fetched_at = float(cache.get("fetched_at", 0.0) or 0.0)
+        cache_age = round(now_ts - cache_fetched_at, 2) if cache_fetched_at > 0 else None
+
+        local_backoff_until = float(
+            firebase_backoff_until.get(_firebase_backoff_key("booking_fetch", pid), 0.0) or 0.0
+        )
+        refresh_task = booking_refresh_tasks.get(pid)
+        refresh_running = bool(refresh_task and not refresh_task.done())
+
+        entry = {
+            "camera_id": cid,
+            "parking_id": pid,
+            "booking_sync_ready": bool(info.get("booking_sync_ready", False)),
+            "booking_sync_booking_count": int(info.get("booking_sync_booking_count", 0) or 0),
+            "booking_sync_last_try_age_seconds": (
+                round(now_ts - float(info.get("booking_sync_last_try", 0.0) or 0.0), 2)
+                if float(info.get("booking_sync_last_try", 0.0) or 0.0) > 0
+                else None
+            ),
+            "lookup_available": bool(parking_booking_lookup_state.get(pid, False)),
+            "cache_bookings_count": int(len(cache.get("bookings", []) or [])),
+            "cache_age_seconds": cache_age,
+            "cache_ttl_seconds": BOOKING_CACHE_TTL_SECONDS,
+            "booking_fetch_backoff_active": now_ts < local_backoff_until,
+            "booking_fetch_backoff_remaining_seconds": _remaining_seconds(local_backoff_until, now_ts),
+            "refresh_task_running": refresh_running,
+        }
+        all_entries.append(entry)
+
+    return {
+        "status": "ok",
+        "timestamp": datetime.now().isoformat(),
+        "global_network_backoff_active": _is_global_firebase_network_backoff_active(now_ts),
+        "global_network_backoff_remaining_seconds": _remaining_seconds(firebase_network_backoff_until, now_ts),
+        "count": len(all_entries),
+        "entries": all_entries,
+    }
+
+
 @app.get("/api/detected-plates")
 async def get_detected_plates(camera_id: str = Query(None), limit: int = Query(50)):
     """Get recently detected number plates"""
@@ -1835,7 +3180,7 @@ WEBCAM_CONTROL_HTML = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>🎥 CityFlux Webcam Control</title>
+    <title>CityFlux Webcam Control</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         
@@ -2149,7 +3494,7 @@ WEBCAM_CONTROL_HTML = """
 <body>
     <div class="container">
         <div class="header">
-            <h1>🎥 CityFlux Webcam Control Center</h1>
+            <h1>CityFlux Webcam Control Center</h1>
             <p>USB Webcam AI Detection for Traffic & Parking</p>
             <div style="margin-top: 10px;">
                 <span class="status-badge" id="serverStatus">
@@ -2160,15 +3505,15 @@ WEBCAM_CONTROL_HTML = """
         </div>
         
         <div class="tabs">
-            <div class="tab active" onclick="switchTab('parking')">🅿️ Parking Detection</div>
-            <div class="tab" onclick="switchTab('traffic')">🚦 Traffic Detection</div>
+            <div class="tab active" onclick="switchTab('parking')">Parking Detection</div>
+            <div class="tab" onclick="switchTab('traffic')">Traffic Detection</div>
         </div>
         
         <div class="grid">
             <!-- Webcam Devices -->
             <div class="card">
-                <h2>📷 USB Webcam Devices</h2>
-                <button class="btn btn-secondary" onclick="refreshDevices()">🔄 Refresh Devices</button>
+                <h2>USB Webcam Devices</h2>
+                <button class="btn btn-secondary" onclick="refreshDevices()">Refresh Devices</button>
                 <div class="device-list" id="deviceList">
                     <p style="color: #888;">Click refresh to scan for webcams...</p>
                 </div>
@@ -2176,7 +3521,7 @@ WEBCAM_CONTROL_HTML = """
             
             <!-- Parking Tab -->
             <div class="card tab-content active" id="parking-tab">
-                <h2>🅿️ Parking Detection Setup</h2>
+                <h2>Parking Detection Setup</h2>
                 <div class="form-group">
                     <label>Select Webcam Device</label>
                     <select id="parkingWebcam">
@@ -2190,13 +3535,13 @@ WEBCAM_CONTROL_HTML = """
                     </select>
                 </div>
                 <button class="btn btn-primary" onclick="startParkingDetection()" id="startParkingBtn">
-                    ▶️ Start Parking Detection
+                    Start Parking Detection
                 </button>
             </div>
             
             <!-- Traffic Tab -->
             <div class="card tab-content" id="traffic-tab">
-                <h2>🚦 Traffic Detection Setup</h2>
+                <h2>Traffic Detection Setup</h2>
                 <div class="form-group">
                     <label>Select Webcam Device</label>
                     <select id="trafficWebcam">
@@ -2210,14 +3555,14 @@ WEBCAM_CONTROL_HTML = """
                     </select>
                 </div>
                 <button class="btn btn-secondary" onclick="startTrafficDetection()" id="startTrafficBtn">
-                    ▶️ Start Traffic Detection
+                    Start Traffic Detection
                 </button>
             </div>
         </div>
         
         <!-- Active Streams -->
         <div class="card">
-            <h2>📡 Active Camera Streams</h2>
+            <h2>Active Camera Streams</h2>
             <div class="active-streams" id="activeStreams">
                 <p style="color: #888;">No active streams. Start a detection above.</p>
             </div>
@@ -2225,7 +3570,7 @@ WEBCAM_CONTROL_HTML = """
         
         <!-- Live Preview -->
         <div class="card" id="previewCard" style="display: none;">
-            <h2>📺 Live Preview</h2>
+            <h2>Live Preview</h2>
             <div class="video-container">
                 <img id="previewImg" src="" alt="Live Preview">
             </div>
@@ -2244,13 +3589,13 @@ WEBCAM_CONTROL_HTML = """
                 </div>
             </div>
             <button class="btn btn-danger" onclick="stopCurrentStream()" style="margin-top: 15px;">
-                ⏹️ Stop Stream
+                Stop Stream
             </button>
         </div>
         
         <!-- Log -->
         <div class="card">
-            <h2>📋 Activity Log</h2>
+            <h2>Activity Log</h2>
             <div id="log"></div>
         </div>
     </div>
@@ -2261,6 +3606,7 @@ WEBCAM_CONTROL_HTML = """
         let parkingAreas = [];
         let trafficCameras = [];
         let webcamDevices = [];
+        let previewRetryTimer = null;
         
         // Initialize
         document.addEventListener('DOMContentLoaded', () => {
@@ -2315,7 +3661,7 @@ WEBCAM_CONTROL_HTML = """
                 const trafficSelect = document.getElementById('trafficWebcam');
                 
                 if (webcamDevices.length === 0) {
-                    deviceList.innerHTML = '<p style="color: #ff4444;">⚠️ No USB webcams detected. Please connect a webcam and refresh.</p>';
+                    deviceList.innerHTML = '<p style="color: #ff4444;">No USB webcams detected. Please connect a webcam and refresh.</p>';
                     parkingSelect.innerHTML = '<option value="">No webcams found</option>';
                     trafficSelect.innerHTML = '<option value="">No webcams found</option>';
                     log('No webcams found', 'error');
@@ -2324,7 +3670,7 @@ WEBCAM_CONTROL_HTML = """
                 
                 deviceList.innerHTML = webcamDevices.map(d => `
                     <div class="device-item">
-                        <span>📷 ${d.name}</span>
+                        <span>${d.name}</span>
                         <span class="status-badge online">Index: ${d.index}</span>
                     </div>
                 `).join('');
@@ -2434,17 +3780,31 @@ WEBCAM_CONTROL_HTML = """
                 container.innerHTML = data.cameras.map(c => `
                     <div class="stream-item">
                         <div class="stream-info">
-                            <h4>${c.mode === 'parking' ? '🅿️' : '🚦'} ${c.target_name}</h4>
+                            <h4>${c.target_name}</h4>
                             <span>Device ${c.device_index} | Started: ${new Date(c.started_at).toLocaleTimeString()}</span>
                         </div>
                         <button class="btn btn-danger" style="width: auto; padding: 8px 15px;" onclick="stopStream('${c.camera_id}')">
-                            ⏹️ Stop
+                            Stop
                         </button>
                     </div>
                 `).join('');
             } catch (e) {
                 // Ignore errors during polling
             }
+        }
+
+        function setButtonLoading(buttonId, isLoading, loadingText, defaultText) {
+            const btn = document.getElementById(buttonId);
+            if (!btn) return;
+            btn.disabled = isLoading;
+            btn.textContent = isLoading ? loadingText : defaultText;
+        }
+
+        function triggerFastStreamRefresh() {
+            loadActiveStreams();
+            setTimeout(loadActiveStreams, 400);
+            setTimeout(loadActiveStreams, 1000);
+            setTimeout(loadActiveStreams, 1800);
         }
         
         async function startParkingDetection() {
@@ -2459,6 +3819,11 @@ WEBCAM_CONTROL_HTML = """
                 return;
             }
             
+            setButtonLoading('startParkingBtn', true, 'Starting...', 'Start Parking Detection');
+            const optimisticCameraId = `parking_${parkingId}`;
+            currentStreamId = optimisticCameraId;
+            showPreview(optimisticCameraId);
+            triggerFastStreamRefresh();
             log(`Starting parking detection for ${parkingName}...`, 'info');
             
             try {
@@ -2470,14 +3835,18 @@ WEBCAM_CONTROL_HTML = """
                 
                 if (data.success) {
                     log(`Parking detection started: ${parkingName}`, 'success');
-                    currentStreamId = data.camera_id;
+                    currentStreamId = data.camera_id || optimisticCameraId;
                     showPreview(data.camera_id);
-                    loadActiveStreams();
+                    triggerFastStreamRefresh();
                 } else {
+                    if (currentStreamId === optimisticCameraId) hidePreview();
                     log('Failed to start parking detection', 'error');
                 }
             } catch (e) {
+                if (currentStreamId === optimisticCameraId) hidePreview();
                 log('Error: ' + e.message, 'error');
+            } finally {
+                setButtonLoading('startParkingBtn', false, 'Starting...', 'Start Parking Detection');
             }
         }
         
@@ -2492,6 +3861,11 @@ WEBCAM_CONTROL_HTML = """
                 return;
             }
             
+            setButtonLoading('startTrafficBtn', true, 'Starting...', 'Start Traffic Detection');
+            const optimisticCameraId = `traffic_${cameraId}`;
+            currentStreamId = optimisticCameraId;
+            showPreview(optimisticCameraId);
+            triggerFastStreamRefresh();
             log(`Starting traffic detection for ${cameraName}...`, 'info');
             
             try {
@@ -2503,14 +3877,18 @@ WEBCAM_CONTROL_HTML = """
                 
                 if (data.success) {
                     log(`Traffic detection started: ${cameraName}`, 'success');
-                    currentStreamId = data.camera_id;
+                    currentStreamId = data.camera_id || optimisticCameraId;
                     showPreview(data.camera_id);
-                    loadActiveStreams();
+                    triggerFastStreamRefresh();
                 } else {
+                    if (currentStreamId === optimisticCameraId) hidePreview();
                     log('Failed to start traffic detection', 'error');
                 }
             } catch (e) {
+                if (currentStreamId === optimisticCameraId) hidePreview();
                 log('Error: ' + e.message, 'error');
+            } finally {
+                setButtonLoading('startTrafficBtn', false, 'Starting...', 'Start Traffic Detection');
             }
         }
         
@@ -2542,13 +3920,46 @@ WEBCAM_CONTROL_HTML = """
         
         function showPreview(cameraId) {
             document.getElementById('previewCard').style.display = 'block';
-            // Connect to MJPEG stream
             const isParking = cameraId.startsWith('parking_');
             const streamUrl = isParking ? `/stream/${cameraId}` : `/traffic-stream/${cameraId}`;
-            document.getElementById('previewImg').src = streamUrl;
+            const img = document.getElementById('previewImg');
+            const setFreshSrc = () => {
+                const ts = Date.now();
+                img.src = `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}t=${ts}`;
+            };
+
+            if (previewRetryTimer) {
+                clearInterval(previewRetryTimer);
+                previewRetryTimer = null;
+            }
+
+            img.onload = () => {
+                if (previewRetryTimer) {
+                    clearInterval(previewRetryTimer);
+                    previewRetryTimer = null;
+                }
+            };
+
+            img.onerror = () => {
+                if (previewRetryTimer) return;
+                previewRetryTimer = setInterval(() => {
+                    if (currentStreamId !== cameraId) {
+                        clearInterval(previewRetryTimer);
+                        previewRetryTimer = null;
+                        return;
+                    }
+                    setFreshSrc();
+                }, 450);
+            };
+
+            setFreshSrc();
         }
         
         function hidePreview() {
+            if (previewRetryTimer) {
+                clearInterval(previewRetryTimer);
+                previewRetryTimer = null;
+            }
             document.getElementById('previewCard').style.display = 'none';
             document.getElementById('previewImg').src = '';
             currentStreamId = null;
@@ -2607,23 +4018,23 @@ WEBCAM_CONTROL_HTML = """
                     
                     // Show violation warning if over capacity
                     if (data.is_violation) {
-                        log(`⚠️ VIOLATION: ${data.over_count} vehicles over capacity!`, 'error');
+                        log(`VIOLATION: ${data.over_count} vehicles over capacity!`, 'error');
                     }
                 }
                 
                 // Handle violation warnings
                 else if (data.type === 'violation_warning') {
-                    log(`⚠️ ${data.message} (${data.grace_remaining}s remaining)`, 'error');
+                    log(`${data.message} (${data.grace_remaining}s remaining)`, 'error');
                 }
                 
                 // Handle violation captured
                 else if (data.type === 'violation_captured') {
-                    log(`🚨 ${data.message}`, 'error');
+                    log(`${data.message}`, 'error');
                 }
                 
                 // Handle violation cleared
                 else if (data.type === 'violation_cleared') {
-                    log(`✅ ${data.message}`, 'success');
+                    log(`${data.message}`, 'success');
                 }
             };
             
@@ -2659,7 +4070,7 @@ async def webcam_dashboard_websocket(websocket: WebSocket):
     await websocket.accept()
     connected_dashboards.add(websocket)
     
-    print(f"📊 Webcam dashboard connected. Total: {len(connected_dashboards)}")
+    print(f"ðŸ“Š Webcam dashboard connected. Total: {len(connected_dashboards)}")
     
     try:
         while True:
@@ -2669,7 +4080,7 @@ async def webcam_dashboard_websocket(websocket: WebSocket):
             if data.get("type") == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
-        print("📊 Webcam dashboard disconnected")
+        print("ðŸ“Š Webcam dashboard disconnected")
     finally:
         connected_dashboards.discard(websocket)
 
@@ -2687,90 +4098,215 @@ async def process_webcam_frames():
             
             try:
                 now_ts = time.time()
-                if (now_ts - last_processed_at.get(camera_id, 0.0)) < SNAPSHOT_INTERVAL_SECONDS:
+                info = webcam_manager.camera_info.get(camera_id, {})
+                mode = info.get("mode", "parking")
+                started_ts = float(info.get("started_ts", now_ts) or now_ts)
+                camera_age = max(0.0, now_ts - started_ts)
+                snapshot_interval = SNAPSHOT_INTERVAL_SECONDS
+                if mode == "traffic" and camera_age <= STARTUP_FAST_WINDOW_SECONDS:
+                    snapshot_interval = STARTUP_SNAPSHOT_INTERVAL_SECONDS
+                if mode == "parking" and camera_age <= STARTUP_FAST_WINDOW_SECONDS:
+                    snapshot_interval = min(snapshot_interval, 0.45)
+                if (now_ts - last_processed_at.get(camera_id, 0.0)) < snapshot_interval:
                     continue
 
-                # ⚡ Get latest frame from grabber thread (always fresh)
+                # âš¡ Get latest frame from grabber thread (always fresh)
                 frame = webcam_manager.get_latest_frame(camera_id)
                 if frame is None:
                     continue
 
                 frame_for_detection = preprocess_for_detection(frame)
-                
-                info = webcam_manager.camera_info.get(camera_id, {})
-                mode = info.get("mode", "parking")
+                frame_tick = int(frame_tick_by_camera.get(camera_id, 0) or 0) + 1
+                frame_tick_by_camera[camera_id] = frame_tick
+
                 target_id = info.get("target_id", "")
                 target_name = info.get("target_name", "Unknown")
                 total_slots = info.get("total_slots", 20)
+                booking_validation_active = False
+                unbooked_plates_in_frame: List[dict] = []
+                booking_sync_ready = False
                 
                 # ==================== ANPR ENABLED FOR BOTH MODES ====================
                 if ANPR_AVAILABLE and anpr_pipeline:
                     # Use ANPR pipeline for vehicle + plate detection
                     anpr_result = anpr_pipeline.process_frame(frame_for_detection)
+                    traffic_fast_mode = mode == "traffic"
                     
                     # Extract vehicle and plate data
                     detections = []
                     new_plates = []
                     vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
                     occupied_slots = 0
-                    
-                    for vehicle in anpr_result['vehicles']:
-                        v_type = vehicle.get('type', 'car')
-                        if v_type in vehicle_counts:
-                            vehicle_counts[v_type] += 1
-                        
-                        # Calculate slot size for parking
-                        slot_size = 1
-                        if v_type in ['motorcycle', 'bicycle']:
-                            slot_size = 0.5
-                        elif v_type in ['bus', 'truck']:
-                            slot_size = 2
-                        occupied_slots += slot_size
-                        
-                        det = {
-                            "type": v_type,
-                            "bbox": vehicle['bbox'],
-                            "confidence": vehicle['confidence'],
-                            "source": "anpr",
-                            "color": "#00FF00" if v_type == "car" else "#FFFF00" if v_type == "motorcycle" else "#FF8800",
-                            "emoji": "🚗" if v_type == "car" else "🏍️" if v_type == "motorcycle" else "🚛",
-                            "slot_size": slot_size
-                        }
-                        detections.append(det)
-                        
-                        # Keep plate logic out of parking counting path.
-                        if mode != "parking" and vehicle.get('plate') and vehicle['plate'].get('text'):
-                            plate_info = {
-                                "plate_number": vehicle['plate']['text'],
-                                "confidence": vehicle['plate']['confidence'],
-                                "valid": vehicle['plate'].get('valid', False),
-                                "vehicle_type": v_type,
-                                "mode": mode,
-                                "location": target_name,
-                                "timestamp": datetime.now().isoformat()
-                            }
-                            new_plates.append(plate_info)
-                            
-                            # Save valid plates to Firebase
-                            if vehicle['plate'].get('valid') and vehicle['plate']['confidence'] > 0.7:
-                                if parking_ai.frame_count % 150 == 0:  # ~every 5 sec at 30fps
-                                    await save_plate_detection_to_firebase(
-                                        camera_id=camera_id,
-                                        plate_text=vehicle['plate']['text'],
-                                        confidence=vehicle['plate']['confidence'],
-                                        vehicle_type=v_type
-                                    )
+                    parking_fast_start = mode == "parking" and camera_age <= STARTUP_FAST_WINDOW_SECONDS
+                    if mode == "traffic":
+                        # Traffic mode: keep fast counting + include plate detection from ANPR results.
+                        anpr_detections = []
+                        for vehicle in anpr_result['vehicles']:
+                            v_type = vehicle.get('type', 'car')
+                            anpr_bbox = anpr_bbox_xywh_to_xyxy(vehicle.get('bbox', [0, 0, 0, 0]))
+                            plate_data = vehicle.get('plate') or {}
+                            raw_plate_text = str(plate_data.get('text', '')).strip()
+                            plate_confidence = float(plate_data.get("confidence", 0.0) or 0.0)
+                            plate_text = normalize_indian_plate_text(raw_plate_text)
 
-                    # Fuse in angle-robust YOLO detections to recover vehicles ANPR can miss.
-                    yolo_angle_detections = parking_ai.detect_vehicles(frame_for_detection)
-                    for yolo_det in yolo_angle_detections:
-                        yolo_det["source"] = "yolo"
-                    detections = merge_detection_lists(
-                        detections,
-                        yolo_angle_detections,
-                        iou_threshold=0.35,
-                        overlap_min_threshold=0.65,
-                    )
+                            det = {
+                                "type": v_type,
+                                "bbox": anpr_bbox,
+                                "confidence": vehicle.get('confidence', 0.0),
+                                "source": "anpr",
+                                "color": "#00FF00",
+                                "slot_size": 1,
+                            }
+                            if plate_text:
+                                det["plate"] = plate_text
+                                det["plate_confidence"] = max(plate_confidence, 0.55)
+                                det["plate_valid"] = True
+                                new_plates.append({
+                                    "plate_number": plate_text,
+                                    "confidence": det["plate_confidence"],
+                                    "valid": True,
+                                    "vehicle_type": v_type,
+                                    "mode": mode,
+                                    "location": target_name,
+                                    "timestamp": datetime.now().isoformat()
+                                })
+                            anpr_detections.append(det)
+
+                        yolo_detections = sanitize_detections_for_count(frame, parking_ai.detect_vehicles(frame_for_detection))
+                        for yolo_det in yolo_detections:
+                            yolo_det["source"] = "yolo"
+                            yolo_det["color"] = "#00FF00"
+                            yolo_det["slot_size"] = 1
+
+                        detections = merge_detection_lists(
+                            anpr_detections,
+                            yolo_detections,
+                            iou_threshold=0.35,
+                            overlap_min_threshold=0.65,
+                        )
+
+                        # Keep best confidence per plate in this cycle.
+                        if new_plates:
+                            unique_plates: Dict[str, dict] = {}
+                            for plate in new_plates:
+                                key = plate.get("plate_number", "")
+                                if not key:
+                                    continue
+                                if key not in unique_plates or plate.get("confidence", 0) > unique_plates[key].get("confidence", 0):
+                                    unique_plates[key] = plate
+                            new_plates = list(unique_plates.values())
+
+                        # Keep traffic plate persistence as before.
+                        for plate_info in new_plates:
+                            plate_text = plate_info.get("plate_number", "")
+                            plate_conf = float(plate_info.get("confidence", 0.0) or 0.0)
+                            v_type = plate_info.get("vehicle_type", "car")
+                            if plate_text and plate_conf > 0.7 and parking_ai.frame_count % 150 == 0:
+                                await save_plate_detection_to_firebase(
+                                    camera_id=camera_id,
+                                    plate_text=plate_text,
+                                    confidence=plate_conf,
+                                    vehicle_type=v_type
+                                )
+
+                        for det in detections:
+                            v_type = str(det.get("type", "car"))
+                            if v_type in vehicle_counts:
+                                vehicle_counts[v_type] += 1
+                    else:
+                        for vehicle in anpr_result['vehicles']:
+                            v_type = vehicle.get('type', 'car')
+                            anpr_bbox = anpr_bbox_xywh_to_xyxy(vehicle.get('bbox', [0, 0, 0, 0]))
+                            if mode == "parking" and v_type in {"bus", "truck"}:
+                                bx1, by1, bx2, by2 = anpr_bbox
+                                box_area = max(1, (bx2 - bx1) * (by2 - by1))
+                                frame_area = max(1, frame_for_detection.shape[0] * frame_for_detection.shape[1])
+                                if (box_area / frame_area) < 0.22:
+                                    v_type = "car"
+                            plate_data = vehicle.get('plate') or {}
+                            raw_plate_text = str(plate_data.get('text', '')).strip()
+                            plate_confidence = float(plate_data.get("confidence", 0.0) or 0.0)
+                            vehicle_confidence = float(vehicle.get("confidence", 0.0) or 0.0)
+                            plate_text = normalize_indian_plate_text(raw_plate_text)
+                            if plate_text:
+                                plate_confidence = max(plate_confidence, 0.55)
+                                update_plate_cache(camera_id, anpr_bbox, plate_text, plate_confidence, now_ts)
+                            else:
+                                cached_plate, cached_conf = get_cached_plate(camera_id, anpr_bbox, now_ts)
+                                if cached_plate:
+                                    plate_text = cached_plate
+                                    plate_confidence = max(plate_confidence, cached_conf)
+                                elif vehicle_confidence >= 0.22 and should_retry_plate_ocr(camera_id, anpr_bbox, now_ts):
+                                    quick_ocr = parking_fast_start or (len(anpr_result.get("vehicles", [])) >= 5)
+                                    fallback_plate, fallback_conf = detect_plate_from_vehicle_roi(
+                                        frame_for_detection,
+                                        anpr_bbox,
+                                        quick_mode=quick_ocr,
+                                    )
+                                    if fallback_plate:
+                                        plate_text = fallback_plate
+                                        plate_confidence = max(plate_confidence, fallback_conf, 0.55)
+                                        update_plate_cache(camera_id, anpr_bbox, plate_text, plate_confidence, now_ts)
+                            if v_type in vehicle_counts:
+                                vehicle_counts[v_type] += 1
+                            
+                            # Calculate slot size for parking
+                            slot_size = 1
+                            if v_type in ['motorcycle', 'bicycle']:
+                                slot_size = 0.5
+                            elif v_type in ['bus', 'truck']:
+                                slot_size = 2
+                            occupied_slots += slot_size
+                            
+                            det = {
+                                "type": v_type,
+                                "bbox": anpr_bbox,
+                                "confidence": vehicle['confidence'],
+                                "source": "anpr",
+                                "color": "#00FF00" if v_type == "car" else "#FFFF00" if v_type == "motorcycle" else "#FF8800",
+                                "emoji": "CAR" if v_type == "car" else "BIKE" if v_type == "motorcycle" else "TRUCK",
+                                "slot_size": slot_size
+                            }
+                            if plate_text:
+                                det["plate"] = plate_text
+                                det["plate_confidence"] = plate_confidence
+                                det["plate_valid"] = True
+                            detections.append(det)
+                            
+                            # Keep plate detection independent of counting path.
+                            if plate_text:
+                                plate_info = {
+                                    "plate_number": plate_text,
+                                    "confidence": plate_confidence,
+                                    "valid": True,
+                                    "vehicle_type": v_type,
+                                    "mode": mode,
+                                    "location": target_name,
+                                    "timestamp": datetime.now().isoformat()
+                                }
+                                new_plates.append(plate_info)
+                                
+                                # Save valid plates to Firebase
+                                if mode != "parking" and plate_confidence > 0.7:
+                                    if parking_ai.frame_count % 150 == 0:  # ~every 5 sec at 30fps
+                                        await save_plate_detection_to_firebase(
+                                            camera_id=camera_id,
+                                            plate_text=plate_text,
+                                            confidence=plate_confidence,
+                                            vehicle_type=v_type
+                                        )
+
+                    # Keep traffic path lean for faster counting; parking keeps full fusion flow.
+                    if mode == "parking":
+                        yolo_angle_detections = parking_ai.detect_vehicles(frame_for_detection)
+                        for yolo_det in yolo_angle_detections:
+                            yolo_det["source"] = "yolo"
+                        detections = merge_detection_lists(
+                            detections,
+                            yolo_angle_detections,
+                            iou_threshold=0.35,
+                            overlap_min_threshold=0.65,
+                        )
 
                     # In ANPR parking mode, count exactly what is rendered:
                     # ANPR boxes + only robust YOLO recoveries that don't overlap ANPR.
@@ -2798,6 +4334,93 @@ async def process_webcam_frames():
                         visible_detections = anpr_detections + recovered_yolo
 
                     visible_detections = sanitize_detections_for_count(frame, visible_detections)
+
+                    # Fast all-vehicles plate pass for parking only.
+                    if mode == "parking":
+                        ocr_retry_budget = PARKING_PLATE_OCR_MAX_RETRIES_PER_CYCLE
+                        seen_plates_in_frame: Dict[str, float] = {}
+                        for det in visible_detections:
+                            bbox = det.get("bbox", [0, 0, 0, 0])
+                            if not bbox or len(bbox) != 4:
+                                continue
+
+                            current_plate = normalize_indian_plate_text(str(det.get("plate", "")).strip())
+                            current_plate_conf = float(det.get("plate_confidence", 0.0) or 0.0)
+
+                            if current_plate:
+                                current_plate_conf = max(current_plate_conf, 0.55)
+                                det["plate"] = current_plate
+                                det["plate_confidence"] = current_plate_conf
+                                det["plate_valid"] = True
+                                update_plate_cache(camera_id, bbox, current_plate, current_plate_conf, now_ts)
+                                seen_plates_in_frame[current_plate] = max(
+                                    seen_plates_in_frame.get(current_plate, 0.0),
+                                    current_plate_conf,
+                                )
+                                continue
+
+                            candidate_plate = ""
+                            candidate_conf = 0.0
+
+                            cached_plate, cached_conf = get_cached_plate(camera_id, bbox, now_ts)
+                            if cached_plate:
+                                candidate_plate = cached_plate
+                                candidate_conf = max(candidate_conf, cached_conf)
+                            else:
+                                det_conf = float(det.get("confidence", 0.0) or 0.0)
+                                if det_conf >= 0.20 and ocr_retry_budget > 0 and should_retry_plate_ocr(camera_id, bbox, now_ts):
+                                    quick_ocr = parking_fast_start or (len(visible_detections) >= 4)
+                                    fallback_plate, fallback_conf = detect_plate_from_vehicle_roi(
+                                        frame_for_detection,
+                                        bbox,
+                                        quick_mode=quick_ocr,
+                                    )
+                                    ocr_retry_budget -= 1
+                                    if fallback_plate:
+                                        candidate_plate = fallback_plate
+                                        candidate_conf = max(candidate_conf, fallback_conf, 0.55)
+                                        update_plate_cache(camera_id, bbox, candidate_plate, candidate_conf, now_ts)
+
+                            if not candidate_plate:
+                                continue
+
+                            existing_conf = seen_plates_in_frame.get(candidate_plate, 0.0)
+                            if existing_conf > 0 and candidate_conf < (existing_conf + 0.05):
+                                continue
+                            seen_plates_in_frame[candidate_plate] = max(existing_conf, candidate_conf)
+
+                            det["plate"] = candidate_plate
+                            det["plate_confidence"] = candidate_conf
+                            det["plate_valid"] = True
+
+                            new_plates.append({
+                                "plate_number": candidate_plate,
+                                "confidence": candidate_conf,
+                                "valid": True,
+                                "vehicle_type": det.get("type", "car"),
+                                "mode": mode,
+                                "location": target_name,
+                                "timestamp": datetime.now().isoformat()
+                            })
+
+                        if new_plates:
+                            unique_plates: Dict[str, dict] = {}
+                            for plate in new_plates:
+                                key = plate.get("plate_number", "")
+                                if not key:
+                                    continue
+                                if key not in unique_plates or plate.get("confidence", 0) > unique_plates[key].get("confidence", 0):
+                                    unique_plates[key] = plate
+                            new_plates = list(unique_plates.values())
+
+                    # Booking DB flow disabled: pure fast detection + counting + plate detection.
+                    if mode == "parking":
+                        for det in visible_detections:
+                            det.pop("booking_authorized", None)
+                            det.pop("booking_reason", None)
+                            det.pop("booking_id", None)
+                            det.pop("booking_check_pending", None)
+                            det["color"] = "#00FF00"
 
                     # Recompute counts from visible detections for render/count consistency.
                     vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
@@ -2856,6 +4479,7 @@ async def process_webcam_frames():
                             "total_slots": total_slots,
                             "occupied": occupied,
                             "available": available,
+                            "booking_sync_ready": booking_sync_ready,
                             "is_violation": is_violation,
                             "over_count": over_count
                         }
@@ -2865,10 +4489,12 @@ async def process_webcam_frames():
                             overlay = processed_frame.copy()
                             cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 200), -1)
                             cv2.addWeighted(overlay, 0.8, processed_frame, 0.2, 0, processed_frame)
-                            cv2.putText(processed_frame, f"⚠️ VIOLATION: {over_count} EXTRA VEHICLES!", (15, 28),
+                            cv2.putText(processed_frame, f"VIOLATION: {over_count} EXTRA VEHICLES", (15, 28),
                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
                     else:
-                        processed_frame = anpr_result['annotated_frame']
+                        for det in detections:
+                            det["color"] = "#00FF00"
+                        processed_frame = render_live_preview_frame(frame, detections)
                     
                     # Build update data
                     update_data = {
@@ -2877,6 +4503,8 @@ async def process_webcam_frames():
                         "target_id": target_id,
                         "mode": mode,
                         "vehicle_count": actual_vehicle_count,
+                        "counted": actual_vehicle_count,
+                        "detected": actual_vehicle_count,
                         "vehicle_counts": vehicle_counts,
                         "occupied": occupied,
                         "available": available,
@@ -2884,6 +4512,11 @@ async def process_webcam_frames():
                         "occupancy_rate": round((occupied / total_slots) * 100) if total_slots > 0 else 0,
                         "plates_detected": len(new_plates),
                         "recent_plates": new_plates[-5:],  # Last 5 plates
+                        "booking_validation_active": booking_validation_active,
+                        "booking_sync_ready": booking_sync_ready,
+                        "booking_sync_booking_count": int(info.get("booking_sync_booking_count", 0) or 0),
+                        "unbooked_count": len(unbooked_plates_in_frame),
+                        "unbooked_plates": unbooked_plates_in_frame[:10],
                         "anpr_active": True,
                         "is_violation": is_violation,
                         "over_count": over_count,
@@ -2892,7 +4525,15 @@ async def process_webcam_frames():
                     
                     # Update Firebase for parking (reduced frequency to save resources)
                     if mode == "parking":
-                        await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                        if _should_send_parking_status_update(target_id, now_ts):
+                            _schedule_background_task(
+                                update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                            )
+                    elif mode == "traffic" and target_id:
+                        if _should_send_traffic_status_update(target_id, now_ts):
+                            _schedule_background_task(
+                                update_traffic_in_firebase(target_id, actual_vehicle_count, vehicle_counts)
+                            )
                     
                 else:
                     # ==================== FALLBACK: NO ANPR (Original parking detection) ====================
@@ -2939,6 +4580,7 @@ async def process_webcam_frames():
                         "total_slots": total_slots,
                         "occupied": occupied,
                         "available": available,
+                        "booking_sync_ready": False,
                         "is_violation": is_violation,
                         "over_count": over_count
                     }
@@ -2951,7 +4593,7 @@ async def process_webcam_frames():
                         overlay = processed_frame.copy()
                         cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 200), -1)
                         cv2.addWeighted(overlay, 0.8, processed_frame, 0.2, 0, processed_frame)
-                        cv2.putText(processed_frame, f"⚠️ VIOLATION: {over_count} EXTRA VEHICLES!", (15, 28),
+                        cv2.putText(processed_frame, f"VIOLATION: {over_count} EXTRA VEHICLES", (15, 28),
                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
                     
                     update_data = {
@@ -2967,6 +4609,11 @@ async def process_webcam_frames():
                         "vehicle_counts": vehicle_counts,
                         "plates_detected": 0,
                         "recent_plates": [],
+                        "booking_validation_active": False,
+                        "booking_sync_ready": False,
+                        "booking_sync_booking_count": 0,
+                        "unbooked_count": 0,
+                        "unbooked_plates": [],
                         "anpr_active": False,
                         "is_violation": is_violation,
                         "over_count": over_count,
@@ -2974,7 +4621,15 @@ async def process_webcam_frames():
                     }
                     
                     if mode == "parking" and parking_ai.frame_count % 10 == 0:
-                        await update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                        if _should_send_parking_status_update(target_id, now_ts):
+                            _schedule_background_task(
+                                update_parking_in_firebase(target_id, available, occupied, vehicle_counts)
+                            )
+                    elif mode == "traffic" and target_id:
+                        if _should_send_traffic_status_update(target_id, now_ts):
+                            _schedule_background_task(
+                                update_traffic_in_firebase(target_id, actual_vehicle_count, vehicle_counts)
+                            )
                 
                 # Encode and store snapshot frame with stronger compression to reduce lag.
                 _, buffer = cv2.imencode('.jpg', processed_frame, [
@@ -2985,7 +4640,7 @@ async def process_webcam_frames():
                 processed_frame_uri = frame_to_data_uri(processed_frame)
 
                 update_data["processed_frame"] = processed_frame_uri
-                update_data["snapshot_interval_seconds"] = SNAPSHOT_INTERVAL_SECONDS
+                update_data["snapshot_interval_seconds"] = snapshot_interval
                 update_data["target_name"] = target_name
                 update_data["data"] = update_data.copy()
 
@@ -3000,13 +4655,21 @@ async def process_webcam_frames():
                     latest_frames[camera_id] = frame_bytes
                     latest_frame_timestamps[target_id] = now_ts
                     latest_frame_timestamps[camera_id] = now_ts
-                    print(f"📸 Parking snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
+                    _throttled_snapshot_log(
+                        camera_id,
+                        f"Parking snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}",
+                        now_ts,
+                    )
                 else:
                     latest_traffic_frames[target_id] = frame_bytes
                     latest_traffic_frames[camera_id] = frame_bytes
                     latest_traffic_frame_timestamps[target_id] = now_ts
                     latest_traffic_frame_timestamps[camera_id] = now_ts
-                    print(f"🚦 Traffic snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}")
+                    _throttled_snapshot_log(
+                        camera_id,
+                        f"Traffic snapshot: {target_name} ({target_id}), Vehicles: {actual_vehicle_count}",
+                        now_ts,
+                    )
 
                 last_processed_at[camera_id] = now_ts
                 
@@ -3029,7 +4692,7 @@ async def process_webcam_frames():
 @app.get("/stream/{camera_id}")
 async def video_stream(camera_id: str):
     """Hybrid stream: recent processed snapshot + smooth raw preview frames."""
-    print(f"📺 Stream requested for parking camera: {camera_id}")
+    print(f"ðŸ“º Stream requested for parking camera: {camera_id}")
     
     async def generate():
         frame_count = 0
@@ -3037,27 +4700,26 @@ async def video_stream(camera_id: str):
         mapped_camera_id = camera_id if camera_id in webcam_manager.active_cameras else f"parking_{camera_id}"
         while True:
             frame = None
-            frame_ts = latest_frame_timestamps.get(camera_id, 0.0)
-            is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
-
-            if camera_id in latest_frames and is_fresh_snapshot:
-                frame = latest_frames[camera_id]
+            live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
+            if live_frame is not None:
+                overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
+                live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
+                frame = encode_preview_frame(live_frame)
             else:
-                live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
-                if live_frame is not None:
-                    overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
-                    live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
-                    frame = encode_preview_frame(live_frame)
+                frame_ts = latest_frame_timestamps.get(camera_id, 0.0)
+                is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
+                if camera_id in latest_frames and is_fresh_snapshot:
+                    frame = latest_frames[camera_id]
 
             if frame:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
                 frame_count += 1
                 if frame_count == 1:
-                    print(f"✅ Hybrid stream active for parking camera {camera_id}")
+                    print(f"âœ… Hybrid stream active for parking camera {camera_id}")
             else:
                 if frame_count == 0:
-                    print(f"⏳ Waiting for frames from camera {camera_id}...")
+                    print(f"â³ Waiting for frames from camera {camera_id}...")
                     frame_count = -1
                 if (time.time() - stream_start) > STREAM_WAIT_TIMEOUT_SECONDS:
                     break
@@ -3073,7 +4735,7 @@ async def video_stream(camera_id: str):
 @app.get("/traffic-stream/{camera_id}")
 async def traffic_video_stream(camera_id: str):
     """Hybrid stream: recent processed snapshot + smooth raw preview frames."""
-    print(f"📺 Stream requested for traffic camera: {camera_id}")
+    print(f"ðŸ“º Stream requested for traffic camera: {camera_id}")
     
     async def generate():
         frame_count = 0
@@ -3081,27 +4743,26 @@ async def traffic_video_stream(camera_id: str):
         mapped_camera_id = camera_id if camera_id in webcam_manager.active_cameras else f"traffic_{camera_id}"
         while True:
             frame = None
-            frame_ts = latest_traffic_frame_timestamps.get(camera_id, 0.0)
-            is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
-
-            if camera_id in latest_traffic_frames and is_fresh_snapshot:
-                frame = latest_traffic_frames[camera_id]
+            live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
+            if live_frame is not None:
+                overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
+                live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
+                frame = encode_preview_frame(live_frame)
             else:
-                live_frame = webcam_manager.get_latest_frame(mapped_camera_id)
-                if live_frame is not None:
-                    overlay_detections = latest_detections.get(camera_id) or latest_detections.get(mapped_camera_id) or []
-                    live_frame = draw_detection_overlay_for_preview(live_frame, overlay_detections)
-                    frame = encode_preview_frame(live_frame)
+                frame_ts = latest_traffic_frame_timestamps.get(camera_id, 0.0)
+                is_fresh_snapshot = (time.time() - frame_ts) <= (SNAPSHOT_INTERVAL_SECONDS * 1.8)
+                if camera_id in latest_traffic_frames and is_fresh_snapshot:
+                    frame = latest_traffic_frames[camera_id]
 
             if frame:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
                 frame_count += 1
                 if frame_count == 1:
-                    print(f"✅ Hybrid stream active for traffic camera {camera_id}")
+                    print(f"âœ… Hybrid stream active for traffic camera {camera_id}")
             else:
                 if frame_count == 0:
-                    print(f"⏳ Waiting for frames from traffic camera {camera_id}...")
+                    print(f"â³ Waiting for frames from traffic camera {camera_id}...")
                     frame_count = -1
                 if (time.time() - stream_start) > STREAM_WAIT_TIMEOUT_SECONDS:
                     break
@@ -3162,12 +4823,22 @@ async def get_violations(parking_id: str = None, limit: int = 50):
                     def get_val(f):
                         if not f:
                             return None
-                        return f.get("stringValue") or f.get("integerValue") or f.get("booleanValue")
+                        return (
+                            f.get("stringValue")
+                            or f.get("integerValue")
+                            or f.get("doubleValue")
+                            or f.get("booleanValue")
+                            or f.get("timestampValue")
+                        )
                     
                     violation = {
                         "id": doc_id,
+                        "type": get_val(fields.get("type")),
                         "parking_id": get_val(fields.get("parking_id")),
                         "parking_name": get_val(fields.get("parking_name")),
+                        "plate_number": get_val(fields.get("plate_number")),
+                        "violation_reason": get_val(fields.get("violation_reason")),
+                        "booking_status": get_val(fields.get("booking_status")),
                         "vehicle_count": int(get_val(fields.get("vehicle_count")) or 0),
                         "total_slots": int(get_val(fields.get("total_slots")) or 0),
                         "over_count": int(get_val(fields.get("over_count")) or 0),
@@ -3224,7 +4895,7 @@ async def get_violation_status():
 async def test_violation_save():
     """TEST: Save a dummy violation to Firebase to verify connection"""
     try:
-        print("🧪 TESTING: Saving test violation to Firebase...")
+        print("ðŸ§ª TESTING: Saving test violation to Firebase...")
         
         # Create a simple test image (red rectangle)
         test_frame = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -3253,19 +4924,19 @@ async def test_violation_save():
         if result:
             return {
                 "success": True,
-                "message": "✅ Test violation saved to Firebase successfully!",
+                "message": "âœ… Test violation saved to Firebase successfully!",
                 "collection": "parking-camera-violation"
             }
         else:
             return {
                 "success": False,
-                "message": "❌ Failed to save test violation to Firebase"
+                "message": "âŒ Failed to save test violation to Firebase"
             }
             
     except Exception as e:
         return {
             "success": False,
-            "message": f"❌ Error: {str(e)}"
+            "message": f"âŒ Error: {str(e)}"
         }
 
 
@@ -3275,7 +4946,7 @@ async def test_violation_save():
 async def startup_event():
     """Start background tasks"""
     asyncio.create_task(process_webcam_frames())
-    print("🎥 Webcam frame processor started")
+    print("Webcam frame processor started")
 
 
 # ==================== UTILITIES ====================
@@ -3299,30 +4970,30 @@ if __name__ == "__main__":
     
     ip = get_local_ip()
     
-    print("\n" + "="*60)
-    print("🎥 CityFlux USB Webcam Detection Server v2.0")
-    print("   with ANPR (Automatic Number Plate Recognition)")
-    print("="*60)
-    print(f"🤖 Vehicle Detection: {'YOLOv8' if parking_ai.use_yolo else 'OpenCV Fallback'}")
-    print(f"🚗 ANPR Engine: {'Active (PaddleOCR + EasyOCR)' if (ANPR_AVAILABLE and anpr_pipeline) else '❌ Disabled'}")
+    print("\n" + "=" * 60)
+    print("CityFlux USB Webcam Detection Server v2.0")
+    print("with ANPR (Automatic Number Plate Recognition)")
+    print("=" * 60)
+    print(f"Vehicle Detection: {'YOLOv8' if parking_ai.use_yolo else 'OpenCV Fallback'}")
+    print(f"ANPR Engine: {'Active (PaddleOCR + EasyOCR)' if (ANPR_AVAILABLE and anpr_pipeline) else 'Disabled'}")
     if not ANPR_AVAILABLE:
-        print("   └─ Install: pip install paddlepaddle paddleocr")
-    print(f"🌐 Local IP: {ip}")
-    print("="*60)
+        print("Install: pip install paddlepaddle paddleocr")
+    print(f"Local IP: {ip}")
+    print("=" * 60)
     
     # Enumerate webcams at startup
-    print("\n📷 Scanning for USB webcams...")
+    print("\nScanning for USB webcams...")
     devices = webcam_manager.enumerate_devices()
     
-    print(f"\n🖥️  WEBCAM CONTROL PANEL:")
+    print("\nWEBCAM CONTROL PANEL:")
     print(f"   http://{ip}:8001/webcam")
-    print(f"\n🚗 ANPR API ENDPOINTS:")
-    print(f"   GET /api/detected-plates - Recent plate detections")
-    print(f"   GET /api/anpr-stats      - ANPR statistics")
-    print(f"\n📚 API DOCS:")
+    print("\nANPR API ENDPOINTS:")
+    print("   GET /api/detected-plates - Recent plate detections")
+    print("   GET /api/anpr-stats      - ANPR statistics")
+    print("\nAPI DOCS:")
     print(f"   http://localhost:8001/docs")
-    print("\n" + "="*60)
-    print("⚡ Press Ctrl+C to stop the server")
-    print("="*60 + "\n")
+    print("\n" + "=" * 60)
+    print("Press Ctrl+C to stop the server")
+    print("=" * 60 + "\n")
     
     uvicorn.run(app, host="0.0.0.0", port=8001)

@@ -55,6 +55,9 @@ class ANPRConfig:
     use_paddle_ocr: bool = True
     use_easyocr: bool = True
     ensemble_voting: bool = True
+    prefer_gpu: bool = True
+    force_cpu: bool = False
+    easyocr_allowlist: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     
     # Enhancement
     enable_super_resolution: bool = False  # CPU intensive
@@ -283,40 +286,86 @@ class OCREngine:
         self.paddle_reader = None
         self.easy_reader = None
         self.validator = IndianPlateValidator()
+        self.use_gpu = self._should_use_gpu()
         
         self._init_ocr_engines()
+
+    def _should_use_gpu(self) -> bool:
+        """Detect whether OCR should run on GPU."""
+        if self.config.force_cpu:
+            logger.info("OCR configured to run on CPU (force_cpu=True)")
+            return False
+
+        if not self.config.prefer_gpu:
+            return False
+
+        try:
+            import torch
+            gpu_available = bool(torch.cuda.is_available())
+            if gpu_available:
+                logger.info(f"CUDA available for OCR ({torch.cuda.device_count()} device(s))")
+            else:
+                logger.info("CUDA not available for OCR. Using CPU.")
+            return gpu_available
+        except Exception as e:
+            logger.info(f"Could not verify CUDA for OCR ({e}). Using CPU.")
+            return False
+
+    def _init_paddle_reader(self, use_gpu: bool):
+        """Create PaddleOCR reader."""
+        from paddleocr import PaddleOCR
+        return PaddleOCR(
+            use_angle_cls=True,
+            lang='en',
+            use_gpu=use_gpu,
+            show_log=False,
+            det_db_thresh=0.3,
+            det_db_box_thresh=0.5,
+            rec_batch_num=6,
+        )
+
+    def _init_easy_reader(self, use_gpu: bool):
+        """Create EasyOCR reader."""
+        import easyocr
+        return easyocr.Reader(
+            ['en'],
+            gpu=use_gpu,
+            verbose=False
+        )
     
     def _init_ocr_engines(self):
         """Initialize OCR engines"""
         # PaddleOCR - Best for structured text
         if self.config.use_paddle_ocr:
             try:
-                from paddleocr import PaddleOCR
-                self.paddle_reader = PaddleOCR(
-                    use_angle_cls=True,
-                    lang='en',
-                    use_gpu=True,
-                    show_log=False,
-                    det_db_thresh=0.3,
-                    det_db_box_thresh=0.5,
-                    rec_batch_num=6,
-                )
-                logger.info("✅ PaddleOCR initialized")
+                self.paddle_reader = self._init_paddle_reader(self.use_gpu)
+                logger.info(f"PaddleOCR initialized ({'GPU' if self.use_gpu else 'CPU'})")
             except Exception as e:
-                logger.warning(f"⚠️ PaddleOCR not available: {e}")
+                if self.use_gpu:
+                    logger.warning(f"PaddleOCR GPU init failed, retrying on CPU: {e}")
+                    try:
+                        self.paddle_reader = self._init_paddle_reader(False)
+                        logger.info("PaddleOCR initialized (CPU fallback)")
+                    except Exception as cpu_error:
+                        logger.warning(f"PaddleOCR not available: {cpu_error}")
+                else:
+                    logger.warning(f"PaddleOCR not available: {e}")
         
         # EasyOCR - Good fallback
         if self.config.use_easyocr:
             try:
-                import easyocr
-                self.easy_reader = easyocr.Reader(
-                    ['en'],
-                    gpu=True,
-                    verbose=False
-                )
-                logger.info("✅ EasyOCR initialized")
+                self.easy_reader = self._init_easy_reader(self.use_gpu)
+                logger.info(f"EasyOCR initialized ({'GPU' if self.use_gpu else 'CPU'})")
             except Exception as e:
-                logger.warning(f"⚠️ EasyOCR not available: {e}")
+                if self.use_gpu:
+                    logger.warning(f"EasyOCR GPU init failed, retrying on CPU: {e}")
+                    try:
+                        self.easy_reader = self._init_easy_reader(False)
+                        logger.info("EasyOCR initialized (CPU fallback)")
+                    except Exception as cpu_error:
+                        logger.warning(f"EasyOCR not available: {cpu_error}")
+                else:
+                    logger.warning(f"EasyOCR not available: {e}")
     
     def read_paddle(self, image: np.ndarray) -> List[Tuple[str, float]]:
         """Read text using PaddleOCR"""
@@ -331,9 +380,11 @@ class OCREngine:
                 for line in results[0]:
                     if line and len(line) >= 2:
                         text = line[1][0]
-                        conf = line[1][1]
+                        conf = float(line[1][1])
+                        if conf < self.config.ocr_confidence_threshold:
+                            continue
                         cleaned = self.validator.clean_plate_text(text)
-                        if len(cleaned) >= 4:
+                        if len(cleaned) >= 6:
                             texts.append((cleaned, conf))
             
             return texts
@@ -347,12 +398,24 @@ class OCREngine:
             return []
         
         try:
-            results = self.easy_reader.readtext(image)
+            try:
+                results = self.easy_reader.readtext(
+                    image,
+                    allowlist=self.config.easyocr_allowlist,
+                    paragraph=False,
+                    detail=1,
+                )
+            except TypeError:
+                # Backward compatibility for older EasyOCR versions.
+                results = self.easy_reader.readtext(image)
             texts = []
             
             for (bbox, text, conf) in results:
+                conf = float(conf)
+                if conf < self.config.ocr_confidence_threshold:
+                    continue
                 cleaned = self.validator.clean_plate_text(text)
-                if len(cleaned) >= 4:
+                if len(cleaned) >= 6:
                     texts.append((cleaned, conf))
             
             return texts
@@ -1111,7 +1174,9 @@ def create_anpr_pipeline(
     use_easyocr: bool = True,
     enable_tracking: bool = True,
     vehicle_conf: float = 0.25,
-    plate_conf: float = 0.3
+    plate_conf: float = 0.3,
+    prefer_gpu: bool = True,
+    force_cpu: bool = False,
 ) -> ANPRPipeline:
     """Create ANPR pipeline with custom settings"""
     config = ANPRConfig(
@@ -1120,6 +1185,8 @@ def create_anpr_pipeline(
         enable_tracking=enable_tracking,
         vehicle_confidence=vehicle_conf,
         plate_confidence=plate_conf,
+        prefer_gpu=prefer_gpu,
+        force_cpu=force_cpu,
     )
     return ANPRPipeline(config)
 
