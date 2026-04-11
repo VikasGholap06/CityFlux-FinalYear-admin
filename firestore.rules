@@ -196,8 +196,9 @@ service cloud.firestore {
     }
 
     // ═══════════════════════════════════════════════════════════
-    // 🚫 PARKING VIOLATIONS COLLECTION (Manual by Police)
+    // 🚫 PARKING VIOLATIONS COLLECTION (Manual by Police/Admin)
     // - Police can create violations (officerId must match auth uid)
+    // - Admin can create violations from dashboard workflow
     // - All authenticated users can read violations
     // - Police can update violations (status, notes, etc.)
     // - No one can delete violations
@@ -206,9 +207,11 @@ service cloud.firestore {
       // All authenticated users can read violations
       allow read: if isAuthenticated();
 
-      // Police can create violations; officerId must match auth uid
-      allow create: if isPolice()
-        && request.resource.data.officerId == request.auth.uid;
+      // Police/Admin can create violations
+      // Police: officerId must match auth uid
+      // Admin: can create from dashboard even when officerId is system/admin id
+      allow create: if (isPolice() && request.resource.data.officerId == request.auth.uid)
+        || isAdmin();
 
       // Police can update violations
       // Admin can also update violations
@@ -216,6 +219,16 @@ service cloud.firestore {
 
       // No one can delete violations (maintain audit trail)
       allow delete: if false;
+    }
+
+    // 🔔 VIOLATION NOTIFICATIONS AUDIT
+    // - Police/Admin can create delivery logs
+    // - Police/Admin can read for tracking
+    // - No updates/deletes to preserve audit integrity
+    match /violation_notifications/{notificationId} {
+      allow read: if isPolice() || isAdmin();
+      allow create: if isPolice() || isAdmin();
+      allow update, delete: if false;
     }
 
     // ═══════════════════════════════════════════════════════════

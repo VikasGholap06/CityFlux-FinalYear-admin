@@ -6,7 +6,7 @@ import { getDatabase, ref, get } from "firebase/database";
 
 // Firebase config
 const firebaseConfig = {
-  apiKey: "AIzaSyBJX0hmi01TiQuSt0ZouAdoq9wFOz8g2mo",
+  apiKey: "AIzaSyBJX0hmi01TiQuSt0ZouAdoq1wFOz8g2mo",
   authDomain: "cityflux-1adab.firebaseapp.com",
   databaseURL: "https://cityflux-1adab-default-rtdb.firebaseio.com",
   projectId: "cityflux-1adab",

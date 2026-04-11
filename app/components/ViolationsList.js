@@ -14,7 +14,9 @@ import {
   Filter,
   RefreshCw,
   ChevronDown,
-  Image
+  Image,
+  Download,
+  FileText
 } from "lucide-react";
 import { 
   listenViolations, 
@@ -38,6 +40,7 @@ const VIOLATION_TYPE_LABELS = {
 };
 
 const ACTION_TYPE_LABELS = {
+  illegal_parking: { label: "Illegal Parking", color: "bg-red-100 text-red-700", icon: "🚫" },
   warning: { label: "Warning", color: "bg-yellow-100 text-yellow-700", icon: "⚠️" },
   fine: { label: "Fine", color: "bg-red-100 text-red-700", icon: "💰" },
   tow: { label: "Tow", color: "bg-purple-100 text-purple-700", icon: "🚛" }
@@ -49,6 +52,12 @@ const STATUS_LABELS = {
   Resolved: { label: "Resolved", color: "bg-green-100 text-green-700" },
   Paid: { label: "Paid", color: "bg-blue-100 text-blue-700" },
   Appealed: { label: "Appealed", color: "bg-purple-100 text-purple-700" }
+};
+
+const NOTIFICATION_LABELS = {
+  sent: { label: "SMS Sent", color: "bg-green-100 text-green-700" },
+  failed: { label: "SMS Failed", color: "bg-red-100 text-red-700" },
+  not_sent: { label: "SMS Pending", color: "bg-yellow-100 text-yellow-700" }
 };
 
 export default function ViolationsList() {
@@ -88,6 +97,123 @@ export default function ViolationsList() {
     active: violations.filter(v => v.status === "Active").length,
     resolved: violations.filter(v => v.status === "Resolved").length,
     totalFines: violations.reduce((sum, v) => sum + (parseInt(v.fineAmount) || 0), 0)
+  };
+
+  const exportRows = filteredViolations.map((v) => ({
+    id: v.id || "",
+    timestamp: v.timestamp ? new Date(v.timestamp).toLocaleString() : "",
+    zone: v.parkingAreaName || v.address || "",
+    vehicleNumber: v.vehicleInfo || v.vehicleNumber || "",
+    violationType: v.violationType || "",
+    actionType: v.actionType || "",
+    status: v.status || "",
+    fineAmount: Number(v.fineAmount || 0),
+    source: v.source || "",
+    notificationStatus: v.notificationStatus || "",
+    description: (v.description || "").replace(/\s+/g, " ").trim()
+  }));
+
+  const exportCsv = () => {
+    const headers = [
+      "ID",
+      "Timestamp",
+      "Zone",
+      "Vehicle Number",
+      "Violation Type",
+      "Action Type",
+      "Status",
+      "Fine Amount",
+      "Source",
+      "Notification",
+      "Description"
+    ];
+    const escapeCell = (value) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const lines = [
+      headers.map(escapeCell).join(","),
+      ...exportRows.map((row) =>
+        [
+          row.id,
+          row.timestamp,
+          row.zone,
+          row.vehicleNumber,
+          row.violationType,
+          row.actionType,
+          row.status,
+          row.fineAmount,
+          row.source,
+          row.notificationStatus,
+          row.description
+        ].map(escapeCell).join(",")
+      )
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `violations-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(link.href);
+  };
+
+  const exportPdf = () => {
+    const reportDate = new Date().toLocaleString();
+    const rowsHtml = exportRows.length
+      ? exportRows
+          .map(
+            (row, idx) => `
+              <tr>
+                <td>${idx + 1}</td>
+                <td>${row.timestamp || "-"}</td>
+                <td>${row.zone || "-"}</td>
+                <td>${row.vehicleNumber || "-"}</td>
+                <td>${row.violationType || "-"}</td>
+                <td>${row.status || "-"}</td>
+                <td>INR ${row.fineAmount || 0}</td>
+              </tr>`
+          )
+          .join("")
+      : `<tr><td colspan="7" style="text-align:center;">No violations found for selected filters.</td></tr>`;
+
+    const printWindow = window.open("", "_blank", "width=1000,height=800");
+    if (!printWindow) return;
+    printWindow.document.write(`
+      <html>
+        <head>
+          <title>Violations Report</title>
+          <style>
+            body { font-family: Arial, sans-serif; padding: 24px; color: #111827; }
+            h1 { margin: 0 0 8px; font-size: 22px; }
+            .meta { margin-bottom: 16px; color: #4b5563; font-size: 13px; }
+            table { width: 100%; border-collapse: collapse; font-size: 12px; }
+            th, td { border: 1px solid #d1d5db; padding: 8px; text-align: left; }
+            th { background: #f3f4f6; }
+          </style>
+        </head>
+        <body>
+          <h1>CityFlux Parking Violations Report</h1>
+          <div class="meta">Generated: ${reportDate}</div>
+          <div class="meta">Total: ${stats.total} | Active: ${stats.active} | Resolved: ${stats.resolved} | Total Fines: INR ${stats.totalFines}</div>
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Timestamp</th>
+                <th>Zone</th>
+                <th>Vehicle Number</th>
+                <th>Violation Type</th>
+                <th>Status</th>
+                <th>Fine</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </body>
+      </html>
+    `);
+    printWindow.document.close();
+    printWindow.focus();
+    printWindow.print();
   };
 
   if (loading) {
@@ -169,6 +295,20 @@ export default function ViolationsList() {
               Filters
               <ChevronDown className={`w-4 h-4 transition ${showFilters ? 'rotate-180' : ''}`} />
             </button>
+            <button
+              onClick={exportCsv}
+              className="flex items-center gap-1 px-3 py-1.5 text-sm bg-emerald-100 text-emerald-700 rounded-lg hover:bg-emerald-200 transition"
+            >
+              <Download className="w-4 h-4" />
+              CSV
+            </button>
+            <button
+              onClick={exportPdf}
+              className="flex items-center gap-1 px-3 py-1.5 text-sm bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 transition"
+            >
+              <FileText className="w-4 h-4" />
+              PDF
+            </button>
           </div>
         </div>
         
@@ -218,6 +358,7 @@ export default function ViolationsList() {
               const violationType = VIOLATION_TYPE_LABELS[violation.violationType] || VIOLATION_TYPE_LABELS.other;
               const actionType = ACTION_TYPE_LABELS[violation.actionType] || ACTION_TYPE_LABELS.warning;
               const statusInfo = STATUS_LABELS[violation.status] || STATUS_LABELS.Active;
+              const notificationInfo = NOTIFICATION_LABELS[violation.notificationStatus] || NOTIFICATION_LABELS.not_sent;
               
               return (
                 <div 
@@ -252,6 +393,12 @@ export default function ViolationsList() {
                           </span>
                           <span className={`px-2 py-0.5 rounded text-xs font-medium ${statusInfo.color}`}>
                             {statusInfo.label}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded text-xs font-medium ${notificationInfo.color}`}>
+                            {notificationInfo.label}
+                          </span>
+                          <span className="px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-700">
+                            {violation.source === "ADMIN_MANUAL" ? "Manual" : "AI"}
                           </span>
                         </div>
                         
@@ -396,6 +543,34 @@ export default function ViolationsList() {
                     <p className="font-mono font-bold text-gray-800 text-lg mt-1">
                       {selectedViolation.vehicleInfo}
                     </p>
+                  </div>
+                )}
+
+                <div className="bg-gray-50 p-3 rounded-lg">
+                  <p className="text-xs text-gray-500">Notification</p>
+                  <p className="font-medium text-gray-800 mt-1">
+                    {(NOTIFICATION_LABELS[selectedViolation.notificationStatus] || NOTIFICATION_LABELS.not_sent).label}
+                  </p>
+                </div>
+
+                <div className="bg-gray-50 p-3 rounded-lg">
+                  <p className="text-xs text-gray-500">Source</p>
+                  <p className="font-medium text-gray-800 mt-1">
+                    {selectedViolation.source === "ADMIN_MANUAL" ? "Admin Manual" : "AI Camera"}
+                  </p>
+                </div>
+
+                {selectedViolation.ownerPhone && (
+                  <div className="bg-gray-50 p-3 rounded-lg col-span-2">
+                    <p className="text-xs text-gray-500">Owner Mobile</p>
+                    <p className="font-medium text-gray-800 mt-1">{selectedViolation.ownerPhone}</p>
+                  </div>
+                )}
+
+                {selectedViolation.dueAt && (
+                  <div className="bg-gray-50 p-3 rounded-lg col-span-2">
+                    <p className="text-xs text-gray-500">Fine Due Date</p>
+                    <p className="font-medium text-gray-800 mt-1">{new Date(selectedViolation.dueAt).toLocaleString()}</p>
                   </div>
                 )}
                 

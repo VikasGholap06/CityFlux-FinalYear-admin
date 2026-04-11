@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { collection, onSnapshot } from "firebase/firestore";
+import { collection, onSnapshot, query, where } from "firebase/firestore";
 import { db } from "../../services/firebase";
 import { 
   Camera, 
@@ -27,6 +27,14 @@ import {
   Zap,
   ExternalLink
 } from "lucide-react";
+import {
+  FINE_AMOUNTS,
+  VIOLATION_TYPES,
+  createManualViolation,
+  checkRecentViolation,
+  findOwnerContactByVehicle,
+  normalizeVehicleNumber
+} from "../../services/violationService";
 
 // Python Server URL - Use HTTPS since server runs with SSL
 // Main backend API server (FastAPI) - runs on port 8000
@@ -588,6 +596,252 @@ function ViolationAlertBanner({ violation, onClose }) {
   );
 }
 
+function VehicleStatusBadge({ status }) {
+  if (status === "BOOKED") {
+    return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-green-100 text-green-700 border border-green-200">BOOKED</span>;
+  }
+  return <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-gray-100 text-gray-700 border border-gray-200">OTHER</span>;
+}
+
+function RaiseViolationModal({
+  open,
+  onClose,
+  zone,
+  parkingAreas,
+  bookedPlates,
+  plate,
+  ownerPhone,
+  evidencePreview,
+  onCreated
+}) {
+  const [vehicleNumber, setVehicleNumber] = useState("");
+  const [selectedParkingId, setSelectedParkingId] = useState("");
+  const [violationType, setViolationType] = useState(VIOLATION_TYPES.ILLEGAL_PARKING);
+  const [fineAmount, setFineAmount] = useState(FINE_AMOUNTS[VIOLATION_TYPES.ILLEGAL_PARKING] || 500);
+  const [note, setNote] = useState("");
+  const [dueDate, setDueDate] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const normalized = normalizeVehicleNumber(plate || "");
+    setVehicleNumber(normalized);
+    setSelectedParkingId(zone?.id || "");
+    setFineAmount(FINE_AMOUNTS[VIOLATION_TYPES.ILLEGAL_PARKING] || 500);
+    setViolationType(VIOLATION_TYPES.ILLEGAL_PARKING);
+    setNote("");
+    setDueDate("");
+  }, [open, plate, zone]);
+
+  useEffect(() => {
+    setFineAmount(FINE_AMOUNTS[violationType] || 500);
+  }, [violationType]);
+
+  if (!open) return null;
+  const optionsMap = new Map();
+  (parkingAreas || []).forEach((area) => {
+    if (!area?.id) return;
+    optionsMap.set(String(area.id), {
+      id: String(area.id),
+      address: area.address || area.name || String(area.id),
+      name: area.name || area.address || String(area.id)
+    });
+  });
+  if (zone?.id) {
+    const zoneId = String(zone.id);
+    if (!optionsMap.has(zoneId)) {
+      optionsMap.set(zoneId, {
+        id: zoneId,
+        address: zone.address || zone.name || zoneId,
+        name: zone.name || zone.address || zoneId
+      });
+    }
+  }
+  if (selectedParkingId && !optionsMap.has(String(selectedParkingId))) {
+    const fallbackId = String(selectedParkingId);
+    optionsMap.set(fallbackId, {
+      id: fallbackId,
+      address: zone?.address || zone?.name || fallbackId,
+      name: zone?.name || zone?.address || fallbackId
+    });
+  }
+  const areaOptions = Array.from(optionsMap.values());
+  const selectedParkingArea = areaOptions.find((p) => p.id === selectedParkingId) || zone;
+
+  const submitViolation = async () => {
+    const normalizedPlate = normalizeVehicleNumber(vehicleNumber);
+    if (!normalizedPlate || !selectedParkingArea?.id) {
+      alert("Vehicle number and parking zone are required.");
+      return;
+    }
+    if ((bookedPlates || []).includes(normalizedPlate)) {
+      alert("This vehicle is currently in booked list for this zone.");
+      return;
+    }
+
+    const hasRecentDuplicate = await checkRecentViolation(normalizedPlate, selectedParkingArea.id);
+    let allowDuplicate = false;
+    if (hasRecentDuplicate) {
+      const proceed = window.confirm(
+        "Recent violation already exists for this vehicle in this zone (within 1 hour). Do you still want to raise a new violation?"
+      );
+      if (!proceed) return;
+      allowDuplicate = true;
+    }
+
+    setSaving(true);
+    try {
+      const result = await createManualViolation({
+        actionType: "illegal_parking",
+        violationType,
+        fineAmount: Number(fineAmount) || 500,
+        imageUrl: evidencePreview || "",
+        note: note || "Raised by admin from realtime zone monitor",
+        description: `Manual violation raised for ${normalizedPlate} at ${selectedParkingArea.address || selectedParkingArea.name || selectedParkingArea.id}`,
+        vehicleNumber: normalizedPlate,
+        parkingAreaId: selectedParkingArea.id,
+        parkingAreaName: selectedParkingArea.address || selectedParkingArea.name || selectedParkingArea.id,
+        address: selectedParkingArea.address || selectedParkingArea.name || "",
+        totalSlots: Number(selectedParkingArea.totalSlots || 0),
+        detectedVehicles: Number(selectedParkingArea.realTimeData?.vehicleCount || 0),
+        ownerPhone: ownerPhone || "",
+        dueAt: dueDate ? new Date(dueDate).toISOString() : null,
+        status: "Active",
+        allowDuplicate
+      });
+
+      if (!result.success) {
+        alert(result.error || "Failed to raise violation.");
+        return;
+      }
+
+      if (ownerPhone) {
+        await fetch("/api/violations/notify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            violationId: result.id,
+            phone: ownerPhone,
+            vehicleNumber: normalizedPlate,
+            parkingAreaName: selectedParkingArea.address || selectedParkingArea.name || selectedParkingArea.id,
+            fineAmount: Number(fineAmount) || 500,
+            dueAt: dueDate || null,
+            channel: "sms"
+          })
+        });
+      }
+
+      onCreated?.();
+      onClose?.();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[70] flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl w-full max-w-2xl border border-[#e5e7eb] shadow-2xl overflow-hidden">
+        <div className="px-6 py-4 border-b bg-gradient-to-r from-[#1e40af] to-[#3b82f6] flex items-center justify-between">
+          <div>
+            <h3 className="text-lg font-bold text-white">Raise Parking Violation</h3>
+            <p className="text-xs text-blue-100">Professional enforcement form</p>
+          </div>
+          <button onClick={onClose} className="p-2 rounded bg-white/10 hover:bg-white/20">
+            <X className="w-5 h-5 text-white" />
+          </button>
+        </div>
+        <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-4 bg-[#f8fafc]">
+          <div className="md:col-span-2 bg-white rounded-xl border p-3">
+            <p className="text-xs font-semibold text-gray-500 mb-1">Zone</p>
+            <select
+              value={selectedParkingId}
+              onChange={(e) => setSelectedParkingId(e.target.value)}
+              className="w-full mt-1 border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white text-[#1e40af] font-semibold"
+            >
+              <option value="">Select parking area</option>
+              {areaOptions.map((area) => (
+                <option key={area.id} value={area.id}>
+                  {area.address || area.name || area.id}
+                </option>
+              ))}
+            </select>
+            {areaOptions.length === 0 && (
+              <p className="text-[11px] text-red-500 mt-1">No parking area found. Please select a zone from camera list first.</p>
+            )}
+          </div>
+          <div>
+            <label className="text-xs text-gray-600 font-semibold">Vehicle Number</label>
+            <input
+              value={vehicleNumber}
+              onChange={(e) => setVehicleNumber(e.target.value.toUpperCase())}
+              className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white"
+              placeholder="MH12AB1234"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-gray-600 font-semibold">Violation Type</label>
+            <select
+              value={violationType}
+              onChange={(e) => setViolationType(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white"
+            >
+              {Object.values(VIOLATION_TYPES).map((type) => (
+                <option key={type} value={type}>{type}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-xs text-gray-600 font-semibold">Fine Amount (INR)</label>
+            <input
+              type="number"
+              min="0"
+              value={fineAmount}
+              onChange={(e) => setFineAmount(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white"
+            />
+          </div>
+          <div>
+            <label className="text-xs text-gray-600 font-semibold">Due Date</label>
+            <input
+              type="datetime-local"
+              value={dueDate}
+              onChange={(e) => setDueDate(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white"
+            />
+          </div>
+          <div className="md:col-span-2 bg-white rounded-xl border p-3">
+            <p className="text-xs text-gray-600 font-semibold mb-2">Evidence Preview (Realtime)</p>
+            {evidencePreview ? (
+              <img src={evidencePreview} alt="Evidence preview" className="w-full h-40 object-cover rounded-lg border" />
+            ) : (
+              <p className="text-xs text-gray-500">No live frame preview available right now. Violation will still be recorded.</p>
+            )}
+          </div>
+          <div className="md:col-span-2">
+            <label className="text-xs text-gray-600 font-semibold">Notes</label>
+            <textarea
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm min-h-24 bg-white"
+              placeholder="Add details for violation..."
+            />
+          </div>
+        </div>
+        <div className="p-5 border-t flex justify-end gap-2 bg-white">
+          <button onClick={onClose} className="px-4 py-2 rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200">Cancel</button>
+          <button
+            onClick={submitViolation}
+            disabled={saving}
+            className="px-4 py-2 rounded-lg bg-[#1e40af] text-white hover:bg-[#1d4ed8] disabled:opacity-50 font-semibold"
+          >
+            {saving ? "Raising..." : "Raise Violation"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function CameraMonitor() {
   const [parkingAreas, setParkingAreas] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -597,6 +851,10 @@ export default function CameraMonitor() {
   const [wsConnected, setWsConnected] = useState(false);
   const [cameraStatus, setCameraStatus] = useState({}); // Track which cameras have mobile connected
   const [violationAlert, setViolationAlert] = useState(null); // Track active violation alert
+  const [zoneSearch, setZoneSearch] = useState("");
+  const [zoneBookedVehicles, setZoneBookedVehicles] = useState([]);
+  const [raiseModalOpen, setRaiseModalOpen] = useState(false);
+  const [raiseContext, setRaiseContext] = useState({ zone: null, plate: "", phone: "", evidencePreview: "" });
   const wsRef = useRef(null);
 
   // Auto-dismiss violation alert after 10 seconds
@@ -668,7 +926,11 @@ export default function CameraMonitor() {
                   timestamp: data.timestamp,
                   isViolation: data.is_violation || false,
                   overCount: data.over_count || 0,
-                  recentPlates: data.recent_plates || []
+                  recentPlates: data.recent_plates || [],
+                  unbookedPlates: data.unbooked_plates || [],
+                  unbookedCount: data.unbooked_count || 0,
+                  bookingValidationActive: data.booking_validation_active || false,
+                  bookingSyncReady: data.booking_sync_ready || false
                 }
               }));
               
@@ -812,6 +1074,91 @@ export default function CameraMonitor() {
 
   // Show only parking cameras (no filtering needed)
   const filteredCameras = allCameras;
+  const selectedCameraLive = selectedCamera
+    ? filteredCameras.find((c) => c.id === selectedCamera.id) || selectedCamera
+    : null;
+
+  useEffect(() => {
+    if (!selectedCameraLive?.id) {
+      setZoneBookedVehicles([]);
+      return;
+    }
+
+    const parkingId = String(selectedCameraLive.id || "");
+    const byDocId = new Map();
+
+    const mapSnapshot = () => {
+      const rows = Array.from(byDocId.values())
+        .filter((row) => row.status === "BOOKED")
+        .sort((a, b) => a.plateNumber.localeCompare(b.plateNumber));
+      setZoneBookedVehicles(rows);
+    };
+
+    const attachQuery = (field) =>
+      onSnapshot(query(collection(db, "bookings"), where(field, "==", parkingId)), (snapshot) => {
+        snapshot.docs.forEach((d) => {
+          const data = d.data() || {};
+          const plateRaw = data.vehicleNumber || data.vehicle_number || data.vehicleNo || "";
+          const plate = normalizeVehicleNumber(plateRaw);
+          const statusRaw = String(data.status || "").toUpperCase();
+          const isBooked = ["CONFIRMED", "BOOKED", "ACTIVE"].includes(statusRaw);
+          byDocId.set(d.id, {
+            bookingId: d.id,
+            plateNumber: plate || "UNKNOWN",
+            vehicleType: data.vehicleType || "car",
+            status: isBooked ? "BOOKED" : "OTHER"
+          });
+        });
+        mapSnapshot();
+      });
+
+    const unsubscribers = [
+      attachQuery("parkingSpotId"),
+      attachQuery("parkingAreaId"),
+      attachQuery("parkingId")
+    ];
+
+    return () => unsubscribers.forEach((unsub) => unsub());
+  }, [selectedCameraLive?.id]);
+
+  const zoneVehicleRows = zoneBookedVehicles;
+
+  const filteredZoneVehicleRows = zoneVehicleRows.filter((row) => {
+    if (!zoneSearch.trim()) return true;
+    return row.plateNumber.includes(normalizeVehicleNumber(zoneSearch));
+  });
+
+  const openRaiseModal = async (zone, plateNumber) => {
+    const normalizedPlate = normalizeVehicleNumber(plateNumber || "");
+    if (!normalizedPlate) {
+      setRaiseContext({
+        zone,
+        plate: "",
+        phone: "",
+        evidencePreview: zone?.realTimeData?.processedFrame || ""
+      });
+      setRaiseModalOpen(true);
+      return;
+    }
+
+    try {
+      const contact = await findOwnerContactByVehicle(normalizedPlate);
+      setRaiseContext({
+        zone,
+        plate: normalizedPlate,
+        phone: contact?.phone || "",
+        evidencePreview: zone?.realTimeData?.processedFrame || ""
+      });
+    } catch (error) {
+      setRaiseContext({
+        zone,
+        plate: normalizedPlate,
+        phone: "",
+        evidencePreview: zone?.realTimeData?.processedFrame || ""
+      });
+    }
+    setRaiseModalOpen(true);
+  };
 
   // Calculate stats
   const connectedCameras = Object.values(cameraStatus).filter(s => s.cameraConnected).length;
@@ -1173,105 +1520,138 @@ export default function CameraMonitor() {
       )}
 
       {/* Camera Detail Modal - FULL SCREEN LIVE VIDEO ONLY */}
-      {selectedCamera && (
-        <div className="fixed inset-0 bg-black flex items-center justify-center z-50">
+      {selectedCameraLive && (
+        <div className="fixed inset-0 bg-black z-50">
           {/* Close Button */}
           <button
             onClick={() => setSelectedCamera(null)}
-            className="absolute top-4 right-4 z-20 p-3 bg-black/60 hover:bg-black/80 rounded-full transition"
+            className="absolute top-4 right-4 z-30 p-3 bg-black/60 hover:bg-black/80 rounded-full transition"
           >
             <X className="w-6 h-6 text-white" />
           </button>
 
-          {/* Camera Name */}
-          <div className="absolute top-4 left-4 z-20 bg-black/60 backdrop-blur-sm px-4 py-2 rounded-lg">
-            <h2 className="text-white font-bold text-lg">{selectedCamera.name || selectedCamera.address}</h2>
-            {selectedCamera.location && (
-              <p className="text-gray-300 text-sm flex items-center gap-1">
-                <MapPin className="w-3 h-3" />
-                {selectedCamera.location.lat?.toFixed(4)}, {selectedCamera.location.lng?.toFixed(4)}
-              </p>
-            )}
-          </div>
-
-          {/* LIVE Badge */}
-          {(selectedCamera.cameraConnected || selectedCamera.realTimeData?.processedFrame) && (
-            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 bg-red-600 px-4 py-2 rounded-lg flex items-center gap-2 animate-pulse">
-              <div className="w-3 h-3 bg-white rounded-full" />
-              <span className="text-white font-bold">LIVE</span>
-            </div>
-          )}
-
-          {/* FULL SCREEN Live Video */}
-          <div className="w-full h-full">
-            {/* Priority: 1. WebSocket processed frame, 2. MJPEG stream, 3. Waiting */}
-            {selectedCamera.realTimeData?.processedFrame ? (
-              <img 
-                src={selectedCamera.realTimeData.processedFrame}
-                alt="Live AI Detection Feed"
-                className="w-full h-full object-contain"
-              />
-            ) : selectedCamera.cameraConnected ? (
-              <img 
-                src={`${WEBCAM_SERVER_URL}/stream/${selectedCamera.id}`}
-                alt="Live Camera Stream"
-                className="w-full h-full object-contain"
-              />
-            ) : (
-              /* Waiting for Camera Connection */
-              <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-gray-900 via-black to-gray-900">
-                <Video className="w-32 h-32 text-gray-600 mb-6 animate-pulse" />
-                <p className="text-white text-2xl font-medium mb-3">{selectedCamera.name || selectedCamera.address}</p>
-                <p className="text-orange-400 text-lg animate-pulse">⏳ Waiting for camera feed...</p>
-                <p className="text-gray-500 mt-4">Connect your mobile camera to start live streaming</p>
-                
-                {/* Connect Button */}
-                <a 
-                  href={`${WEBCAM_SERVER_URL}/webcam`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-8 px-6 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg 
-                    text-lg font-medium hover:from-blue-700 hover:to-purple-700 transition flex items-center gap-3"
-                >
-                  <Smartphone className="w-6 h-6" />
-                  Connect Mobile Camera
-                </a>
-              </div>
-            )}
-          </div>
-
-          {/* Bottom Stats Bar */}
-          {(selectedCamera.cameraConnected || selectedCamera.realTimeData?.processedFrame) && (
-            <div className="absolute bottom-0 left-0 right-0 z-20 bg-gradient-to-t from-black/90 to-transparent p-6">
-              <div className="flex items-center justify-center gap-8">
-                <div className="text-center">
-                  <p className="text-4xl font-bold text-green-400">{selectedCamera.realTimeData?.available || selectedCamera.parkingData?.available || 0}</p>
-                  <p className="text-gray-300">Available</p>
-                </div>
-                <div className="w-px h-12 bg-gray-600" />
-                <div className="text-center">
-                  <p className="text-4xl font-bold text-red-400">{selectedCamera.realTimeData?.occupied || selectedCamera.parkingData?.occupied || 0}</p>
-                  <p className="text-gray-300">Occupied</p>
-                </div>
-                <div className="w-px h-12 bg-gray-600" />
-                <div className="text-center">
-                  <p className="text-4xl font-bold text-blue-400">{selectedCamera.realTimeData?.totalSlots || selectedCamera.parkingData?.totalSlots || 0}</p>
-                  <p className="text-gray-300">Total</p>
-                </div>
-                {selectedCamera.realTimeData?.vehicleCount > 0 && (
-                  <>
-                    <div className="w-px h-12 bg-gray-600" />
-                    <div className="text-center">
-                      <p className="text-4xl font-bold text-purple-400">{selectedCamera.realTimeData.vehicleCount}</p>
-                      <p className="text-gray-300">Detected</p>
-                    </div>
-                  </>
+          <div className="h-full w-full flex flex-col lg:flex-row">
+            {/* Left: Live Camera View */}
+            <div className="relative flex-1 min-h-[62vh] bg-black border-r border-white/10">
+              <div className="absolute top-4 left-4 z-20 bg-black/60 backdrop-blur-sm px-4 py-2 rounded-lg border border-white/10">
+                <h2 className="text-white font-bold text-lg">{selectedCameraLive.name || selectedCameraLive.address}</h2>
+                {selectedCameraLive.location && (
+                  <p className="text-gray-300 text-sm flex items-center gap-1">
+                    <MapPin className="w-3 h-3" />
+                    {selectedCameraLive.location.lat?.toFixed(4)}, {selectedCameraLive.location.lng?.toFixed(4)}
+                  </p>
                 )}
               </div>
+
+              {(selectedCameraLive.cameraConnected || selectedCameraLive.realTimeData?.processedFrame) && (
+                <div className="absolute top-4 left-1/2 -translate-x-1/2 z-20 bg-red-600 px-4 py-2 rounded-lg flex items-center gap-2 animate-pulse">
+                  <div className="w-3 h-3 bg-white rounded-full" />
+                  <span className="text-white font-bold">LIVE</span>
+                </div>
+              )}
+
+              {selectedCameraLive.realTimeData?.processedFrame ? (
+                <img
+                  src={selectedCameraLive.realTimeData.processedFrame}
+                  alt="Live AI Detection Feed"
+                  className="w-full h-full object-contain"
+                />
+              ) : selectedCameraLive.cameraConnected ? (
+                <img
+                  src={`${WEBCAM_SERVER_URL}/stream/${selectedCameraLive.id}`}
+                  alt="Live Camera Stream"
+                  className="w-full h-full object-contain"
+                />
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-gray-900 via-black to-gray-900">
+                  <Video className="w-24 h-24 text-gray-600 mb-6 animate-pulse" />
+                  <p className="text-white text-2xl font-medium mb-3">{selectedCameraLive.name || selectedCameraLive.address}</p>
+                  <p className="text-orange-400 text-lg animate-pulse">⏳ Waiting for camera feed...</p>
+                  <p className="text-gray-500 mt-4">Connect your mobile camera to start live streaming</p>
+                  <a
+                    href={`${WEBCAM_SERVER_URL}/webcam`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-8 px-6 py-3 bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-lg text-lg font-medium hover:from-blue-700 hover:to-purple-700 transition flex items-center gap-3"
+                  >
+                    <Smartphone className="w-6 h-6" />
+                    Connect Mobile Camera
+                  </a>
+                </div>
+              )}
             </div>
-          )}
+
+            {/* Right: Compact Realtime Zone Vehicles */}
+            <aside className="w-full lg:w-[390px] xl:w-[420px] bg-gradient-to-b from-[#0a1628] via-[#0d1d35] to-[#0a1628] border-l border-white/10 p-4 flex flex-col">
+              <div className="bg-white/5 border border-white/10 rounded-xl p-3 mb-3">
+                <h4 className="text-white font-bold text-base">Current Booked Vehicles</h4>
+                <p className="text-[11px] text-blue-100 mt-0.5">Live zone-wise booking list from Firestore</p>
+                <div className="grid grid-cols-2 gap-2 mt-3">
+                  <div className="bg-white/10 rounded-lg p-2 text-center">
+                    <p className="text-[11px] text-gray-300">Available</p>
+                    <p className="text-xl font-bold text-green-400">{selectedCameraLive.realTimeData?.available || selectedCameraLive.parkingData?.available || 0}</p>
+                  </div>
+                  <div className="bg-white/10 rounded-lg p-2 text-center">
+                    <p className="text-[11px] text-gray-300">Detected</p>
+                    <p className="text-xl font-bold text-purple-400">{selectedCameraLive.realTimeData?.vehicleCount || 0}</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 mb-3">
+                <input
+                  value={zoneSearch}
+                  onChange={(e) => setZoneSearch(e.target.value)}
+                  className="h-9 px-3 rounded-lg bg-white text-sm text-gray-800 outline-none flex-1"
+                  placeholder="Search plate..."
+                />
+                <button
+                  onClick={() => openRaiseModal(selectedCameraLive, zoneSearch.trim() ? zoneSearch : "")}
+                  className="h-9 px-3 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 whitespace-nowrap"
+                >
+                  Raise Unbooked
+                </button>
+              </div>
+
+              <div className="bg-black/30 border border-white/10 rounded-xl p-2 flex-1 overflow-y-auto space-y-2 min-h-0">
+                {filteredZoneVehicleRows.length === 0 && (
+                  <p className="text-xs text-gray-300 py-3 text-center">No active booked vehicles found for this zone.</p>
+                )}
+                {filteredZoneVehicleRows.map((row, idx) => (
+                  <div key={`${row.plateNumber}-${idx}`} className="bg-white/10 rounded-lg px-3 py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-white truncate">{row.plateNumber}</p>
+                      <p className="text-[11px] text-gray-300 truncate">{row.vehicleType}</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <VehicleStatusBadge status={row.status} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-3 text-[11px] text-gray-300 flex items-center justify-between px-1">
+                <span>{wsConnected ? "Realtime sync active" : "Realtime sync reconnecting..."}</span>
+                <span>{filteredZoneVehicleRows.length} listed</span>
+              </div>
+            </aside>
+          </div>
         </div>
       )}
+
+      <RaiseViolationModal
+        open={raiseModalOpen}
+        onClose={() => setRaiseModalOpen(false)}
+        zone={raiseContext.zone}
+        parkingAreas={parkingAreas}
+        plate={raiseContext.plate}
+        ownerPhone={raiseContext.phone}
+        evidencePreview={raiseContext.evidencePreview}
+        onCreated={() => {
+          setZoneSearch("");
+        }}
+        bookedPlates={zoneVehicleRows.map((row) => row.plateNumber)}
+      />
     </div>
   );
 }

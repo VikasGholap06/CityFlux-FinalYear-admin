@@ -4223,30 +4223,9 @@ async def process_webcam_frames():
                                 frame_area = max(1, frame_for_detection.shape[0] * frame_for_detection.shape[1])
                                 if (box_area / frame_area) < 0.22:
                                     v_type = "car"
-                            plate_data = vehicle.get('plate') or {}
-                            raw_plate_text = str(plate_data.get('text', '')).strip()
-                            plate_confidence = float(plate_data.get("confidence", 0.0) or 0.0)
-                            vehicle_confidence = float(vehicle.get("confidence", 0.0) or 0.0)
-                            plate_text = normalize_indian_plate_text(raw_plate_text)
-                            if plate_text:
-                                plate_confidence = max(plate_confidence, 0.55)
-                                update_plate_cache(camera_id, anpr_bbox, plate_text, plate_confidence, now_ts)
-                            else:
-                                cached_plate, cached_conf = get_cached_plate(camera_id, anpr_bbox, now_ts)
-                                if cached_plate:
-                                    plate_text = cached_plate
-                                    plate_confidence = max(plate_confidence, cached_conf)
-                                elif vehicle_confidence >= 0.22 and should_retry_plate_ocr(camera_id, anpr_bbox, now_ts):
-                                    quick_ocr = parking_fast_start or (len(anpr_result.get("vehicles", [])) >= 5)
-                                    fallback_plate, fallback_conf = detect_plate_from_vehicle_roi(
-                                        frame_for_detection,
-                                        anpr_bbox,
-                                        quick_mode=quick_ocr,
-                                    )
-                                    if fallback_plate:
-                                        plate_text = fallback_plate
-                                        plate_confidence = max(plate_confidence, fallback_conf, 0.55)
-                                        update_plate_cache(camera_id, anpr_bbox, plate_text, plate_confidence, now_ts)
+                            # Parking mode now runs count-only pipeline for better realtime performance.
+                            plate_text = ""
+                            plate_confidence = 0.0
                             if v_type in vehicle_counts:
                                 vehicle_counts[v_type] += 1
                             
@@ -4267,34 +4246,7 @@ async def process_webcam_frames():
                                 "emoji": "CAR" if v_type == "car" else "BIKE" if v_type == "motorcycle" else "TRUCK",
                                 "slot_size": slot_size
                             }
-                            if plate_text:
-                                det["plate"] = plate_text
-                                det["plate_confidence"] = plate_confidence
-                                det["plate_valid"] = True
                             detections.append(det)
-                            
-                            # Keep plate detection independent of counting path.
-                            if plate_text:
-                                plate_info = {
-                                    "plate_number": plate_text,
-                                    "confidence": plate_confidence,
-                                    "valid": True,
-                                    "vehicle_type": v_type,
-                                    "mode": mode,
-                                    "location": target_name,
-                                    "timestamp": datetime.now().isoformat()
-                                }
-                                new_plates.append(plate_info)
-                                
-                                # Save valid plates to Firebase
-                                if mode != "parking" and plate_confidence > 0.7:
-                                    if parking_ai.frame_count % 150 == 0:  # ~every 5 sec at 30fps
-                                        await save_plate_detection_to_firebase(
-                                            camera_id=camera_id,
-                                            plate_text=plate_text,
-                                            confidence=plate_confidence,
-                                            vehicle_type=v_type
-                                        )
 
                     # Keep traffic path lean for faster counting; parking keeps full fusion flow.
                     if mode == "parking":
@@ -4335,92 +4287,7 @@ async def process_webcam_frames():
 
                     visible_detections = sanitize_detections_for_count(frame, visible_detections)
 
-                    # Fast all-vehicles plate pass for parking only.
-                    if mode == "parking":
-                        ocr_retry_budget = PARKING_PLATE_OCR_MAX_RETRIES_PER_CYCLE
-                        seen_plates_in_frame: Dict[str, float] = {}
-                        for det in visible_detections:
-                            bbox = det.get("bbox", [0, 0, 0, 0])
-                            if not bbox or len(bbox) != 4:
-                                continue
-
-                            current_plate = normalize_indian_plate_text(str(det.get("plate", "")).strip())
-                            current_plate_conf = float(det.get("plate_confidence", 0.0) or 0.0)
-
-                            if current_plate:
-                                current_plate_conf = max(current_plate_conf, 0.55)
-                                det["plate"] = current_plate
-                                det["plate_confidence"] = current_plate_conf
-                                det["plate_valid"] = True
-                                update_plate_cache(camera_id, bbox, current_plate, current_plate_conf, now_ts)
-                                seen_plates_in_frame[current_plate] = max(
-                                    seen_plates_in_frame.get(current_plate, 0.0),
-                                    current_plate_conf,
-                                )
-                                continue
-
-                            candidate_plate = ""
-                            candidate_conf = 0.0
-
-                            cached_plate, cached_conf = get_cached_plate(camera_id, bbox, now_ts)
-                            if cached_plate:
-                                candidate_plate = cached_plate
-                                candidate_conf = max(candidate_conf, cached_conf)
-                            else:
-                                det_conf = float(det.get("confidence", 0.0) or 0.0)
-                                if det_conf >= 0.20 and ocr_retry_budget > 0 and should_retry_plate_ocr(camera_id, bbox, now_ts):
-                                    quick_ocr = parking_fast_start or (len(visible_detections) >= 4)
-                                    fallback_plate, fallback_conf = detect_plate_from_vehicle_roi(
-                                        frame_for_detection,
-                                        bbox,
-                                        quick_mode=quick_ocr,
-                                    )
-                                    ocr_retry_budget -= 1
-                                    if fallback_plate:
-                                        candidate_plate = fallback_plate
-                                        candidate_conf = max(candidate_conf, fallback_conf, 0.55)
-                                        update_plate_cache(camera_id, bbox, candidate_plate, candidate_conf, now_ts)
-
-                            if not candidate_plate:
-                                continue
-
-                            existing_conf = seen_plates_in_frame.get(candidate_plate, 0.0)
-                            if existing_conf > 0 and candidate_conf < (existing_conf + 0.05):
-                                continue
-                            seen_plates_in_frame[candidate_plate] = max(existing_conf, candidate_conf)
-
-                            det["plate"] = candidate_plate
-                            det["plate_confidence"] = candidate_conf
-                            det["plate_valid"] = True
-
-                            new_plates.append({
-                                "plate_number": candidate_plate,
-                                "confidence": candidate_conf,
-                                "valid": True,
-                                "vehicle_type": det.get("type", "car"),
-                                "mode": mode,
-                                "location": target_name,
-                                "timestamp": datetime.now().isoformat()
-                            })
-
-                        if new_plates:
-                            unique_plates: Dict[str, dict] = {}
-                            for plate in new_plates:
-                                key = plate.get("plate_number", "")
-                                if not key:
-                                    continue
-                                if key not in unique_plates or plate.get("confidence", 0) > unique_plates[key].get("confidence", 0):
-                                    unique_plates[key] = plate
-                            new_plates = list(unique_plates.values())
-
-                    # Booking DB flow disabled: pure fast detection + counting + plate detection.
-                    if mode == "parking":
-                        for det in visible_detections:
-                            det.pop("booking_authorized", None)
-                            det.pop("booking_reason", None)
-                            det.pop("booking_id", None)
-                            det.pop("booking_check_pending", None)
-                            det["color"] = "#00FF00"
+                    # Parking mode uses count-only realtime updates. Booking checks and OCR plate loops are disabled.
 
                     # Recompute counts from visible detections for render/count consistency.
                     vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
@@ -4432,11 +4299,12 @@ async def process_webcam_frames():
                         if v_type in vehicle_counts:
                             vehicle_counts[v_type] += 1
                     
-                    # Store detected plates
-                    if camera_id not in detected_plates:
-                        detected_plates[camera_id] = []
-                    detected_plates[camera_id].extend(new_plates)
-                    detected_plates[camera_id] = detected_plates[camera_id][-100:]  # Keep last 100
+                    # Store detected plates only for traffic path.
+                    if mode != "parking":
+                        if camera_id not in detected_plates:
+                            detected_plates[camera_id] = []
+                        detected_plates[camera_id].extend(new_plates)
+                        detected_plates[camera_id] = detected_plates[camera_id][-100:]  # Keep last 100
                     
                     # Per-cycle count (no smoothing): dashboard value matches live detections.
                     actual_vehicle_count = len(visible_detections)
@@ -4510,13 +4378,13 @@ async def process_webcam_frames():
                         "available": available,
                         "total_slots": total_slots,
                         "occupancy_rate": round((occupied / total_slots) * 100) if total_slots > 0 else 0,
-                        "plates_detected": len(new_plates),
-                        "recent_plates": new_plates[-5:],  # Last 5 plates
-                        "booking_validation_active": booking_validation_active,
-                        "booking_sync_ready": booking_sync_ready,
-                        "booking_sync_booking_count": int(info.get("booking_sync_booking_count", 0) or 0),
-                        "unbooked_count": len(unbooked_plates_in_frame),
-                        "unbooked_plates": unbooked_plates_in_frame[:10],
+                        "plates_detected": 0 if mode == "parking" else len(new_plates),
+                        "recent_plates": [] if mode == "parking" else new_plates[-5:],  # Last 5 plates
+                        "booking_validation_active": False if mode == "parking" else booking_validation_active,
+                        "booking_sync_ready": False if mode == "parking" else booking_sync_ready,
+                        "booking_sync_booking_count": 0 if mode == "parking" else int(info.get("booking_sync_booking_count", 0) or 0),
+                        "unbooked_count": 0 if mode == "parking" else len(unbooked_plates_in_frame),
+                        "unbooked_plates": [] if mode == "parking" else unbooked_plates_in_frame[:10],
                         "anpr_active": True,
                         "is_violation": is_violation,
                         "over_count": over_count,
