@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
-import { collection, onSnapshot, query, where } from "firebase/firestore";
+import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "../../services/firebase";
 import { 
   Camera, 
@@ -852,7 +852,8 @@ export default function CameraMonitor() {
   const [cameraStatus, setCameraStatus] = useState({}); // Track which cameras have mobile connected
   const [violationAlert, setViolationAlert] = useState(null); // Track active violation alert
   const [zoneSearch, setZoneSearch] = useState("");
-  const [zoneBookedVehicles, setZoneBookedVehicles] = useState([]);
+  const [zoneBookingsByParking, setZoneBookingsByParking] = useState({});
+  const [bookingsSyncReady, setBookingsSyncReady] = useState(false);
   const [raiseModalOpen, setRaiseModalOpen] = useState(false);
   const [raiseContext, setRaiseContext] = useState({ zone: null, plate: "", phone: "", evidencePreview: "" });
   const wsRef = useRef(null);
@@ -1079,49 +1080,62 @@ export default function CameraMonitor() {
     : null;
 
   useEffect(() => {
-    if (!selectedCameraLive?.id) {
-      setZoneBookedVehicles([]);
-      return;
-    }
+    const unsubscribe = onSnapshot(collection(db, "bookings"), (snapshot) => {
+      const nextByParking = {};
 
-    const parkingId = String(selectedCameraLive.id || "");
-    const byDocId = new Map();
+      snapshot.docs.forEach((d) => {
+        const data = d.data() || {};
+        const parkingId = String(
+          data.parkingSpotId
+          || data.parkingAreaId
+          || data.parkingId
+          || data.parking_id
+          || data.zoneId
+          || ""
+        );
 
-    const mapSnapshot = () => {
-      const rows = Array.from(byDocId.values())
-        .filter((row) => row.status === "BOOKED")
-        .sort((a, b) => a.plateNumber.localeCompare(b.plateNumber));
-      setZoneBookedVehicles(rows);
-    };
+        if (!parkingId) {
+          return;
+        }
 
-    const attachQuery = (field) =>
-      onSnapshot(query(collection(db, "bookings"), where(field, "==", parkingId)), (snapshot) => {
-        snapshot.docs.forEach((d) => {
-          const data = d.data() || {};
-          const plateRaw = data.vehicleNumber || data.vehicle_number || data.vehicleNo || "";
-          const plate = normalizeVehicleNumber(plateRaw);
-          const statusRaw = String(data.status || "").toUpperCase();
-          const isBooked = ["CONFIRMED", "BOOKED", "ACTIVE"].includes(statusRaw);
-          byDocId.set(d.id, {
-            bookingId: d.id,
-            plateNumber: plate || "UNKNOWN",
-            vehicleType: data.vehicleType || "car",
-            status: isBooked ? "BOOKED" : "OTHER"
-          });
+        const plateRaw = data.vehicleNumber || data.vehicle_number || data.vehicleNo || "";
+        const plate = normalizeVehicleNumber(plateRaw);
+        const statusRaw = String(data.status || data.bookingStatus || "").toUpperCase();
+        const isBooked = ["CONFIRMED", "BOOKED", "ACTIVE"].includes(statusRaw);
+
+        if (!isBooked) {
+          return;
+        }
+
+        if (!nextByParking[parkingId]) {
+          nextByParking[parkingId] = [];
+        }
+
+        nextByParking[parkingId].push({
+          bookingId: d.id,
+          plateNumber: plate || "UNKNOWN",
+          vehicleType: data.vehicleType || data.vehicle_type || "car",
+          status: "BOOKED"
         });
-        mapSnapshot();
       });
 
-    const unsubscribers = [
-      attachQuery("parkingSpotId"),
-      attachQuery("parkingAreaId"),
-      attachQuery("parkingId")
-    ];
+      Object.keys(nextByParking).forEach((parkingId) => {
+        nextByParking[parkingId].sort((a, b) => a.plateNumber.localeCompare(b.plateNumber));
+      });
 
-    return () => unsubscribers.forEach((unsub) => unsub());
-  }, [selectedCameraLive?.id]);
+      setZoneBookingsByParking(nextByParking);
+      setBookingsSyncReady(true);
+    }, (error) => {
+      console.error("Bookings sync error:", error);
+      setBookingsSyncReady(false);
+    });
 
-  const zoneVehicleRows = zoneBookedVehicles;
+    return () => unsubscribe();
+  }, []);
+
+  const zoneVehicleRows = selectedCameraLive?.id
+    ? (zoneBookingsByParking[String(selectedCameraLive.id)] || [])
+    : [];
 
   const filteredZoneVehicleRows = zoneVehicleRows.filter((row) => {
     if (!zoneSearch.trim()) return true;
@@ -1631,7 +1645,7 @@ export default function CameraMonitor() {
               </div>
 
               <div className="mt-3 text-[11px] text-gray-300 flex items-center justify-between px-1">
-                <span>{wsConnected ? "Realtime sync active" : "Realtime sync reconnecting..."}</span>
+                <span>{bookingsSyncReady ? "Firestore booking sync active" : "Firestore booking sync reconnecting..."}</span>
                 <span>{filteredZoneVehicleRows.length} listed</span>
               </div>
             </aside>

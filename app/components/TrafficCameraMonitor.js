@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, GeoPoint } from "firebase/firestore";
+import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, setDoc, GeoPoint, serverTimestamp } from "firebase/firestore";
 import { db } from "../../services/firebase";
 import { 
   Camera, 
@@ -29,6 +29,37 @@ const CAMERA_SERVER_URL = process.env.NEXT_PUBLIC_CAMERA_SERVER || "http://local
 
 // Webcam/ANPR server (webcam_server.py) - runs on port 8001
 const WEBCAM_SERVER_URL = process.env.NEXT_PUBLIC_WEBCAM_SERVER || "http://localhost:8001";
+const TRAFFIC_CAMERA_STALE_MS = 15000;
+const TRAFFIC_FIRESTORE_SYNC_MS = 1000;
+
+function toIsoString(value) {
+  if (!value) return null;
+  if (typeof value === "string") return value;
+  if (value?.toDate) return value.toDate().toISOString();
+  if (value?.seconds) return new Date(value.seconds * 1000).toISOString();
+  if (value instanceof Date) return value.toISOString();
+  return null;
+}
+
+function toTrafficCount(source = {}) {
+  const rawValue = source.countedVehicles
+    ?? source.counted_vehicles
+    ?? source.counted
+    ?? source.vehicleCount
+    ?? source.vehicle_count
+    ?? source.detected
+    ?? 0;
+
+  const parsed = Number(rawValue);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isStatusFresh(status) {
+  if (!status?.lastUpdate && !status?.timestamp) return false;
+  const ts = new Date(status.lastUpdate || status.timestamp).getTime();
+  if (Number.isNaN(ts)) return false;
+  return (Date.now() - ts) <= TRAFFIC_CAMERA_STALE_MS;
+}
 
 // Simple Map Component using iframe (no external dependencies)
 function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
@@ -411,6 +442,49 @@ export default function TrafficCameraMonitor() {
   const [wsConnected, setWsConnected] = useState(false);
   const [cameraStatus, setCameraStatus] = useState({});
   const wsRef = useRef(null);
+  const lastPersistRef = useRef({});
+  const persistInFlightRef = useRef({});
+
+  const persistTrafficCount = async (cameraId, updateData) => {
+    if (!cameraId) return;
+
+    const countedVehicles = toTrafficCount(updateData);
+    const now = Date.now();
+    const previous = lastPersistRef.current[cameraId] || { at: 0, count: null };
+    const countChanged = previous.count !== countedVehicles;
+    const staleEnough = (now - previous.at) >= TRAFFIC_FIRESTORE_SYNC_MS;
+
+    if (!countChanged && !staleEnough) {
+      return;
+    }
+
+    if (persistInFlightRef.current[cameraId]) {
+      return;
+    }
+
+    persistInFlightRef.current[cameraId] = true;
+
+    try {
+      await setDoc(doc(db, "traffic-cameras", cameraId), {
+        vehicleCount: countedVehicles,
+        countedVehicles,
+        counted: countedVehicles,
+        detected: Number(updateData.detected ?? updateData.vehicle_count ?? countedVehicles) || countedVehicles,
+        vehicleCounts: updateData.vehicle_counts || {},
+        cameraSource: updateData.cameraSource || "USB_WEBCAM",
+        lastUpdated: serverTimestamp(),
+      }, { merge: true });
+
+      lastPersistRef.current[cameraId] = {
+        at: now,
+        count: countedVehicles,
+      };
+    } catch (error) {
+      console.error("Traffic Firestore sync error:", error);
+    } finally {
+      persistInFlightRef.current[cameraId] = false;
+    }
+  };
 
   // Safety timeout - stop loading after 5 seconds max
   useEffect(() => {
@@ -443,16 +517,25 @@ export default function TrafficCameraMonitor() {
               const updateTargetId = updateData.target_id || data.target_id || data.camera_id;
               console.log('🚗 Traffic camera update:', updateTargetId);
               
+              const countedVehicles = toTrafficCount(updateData);
+
               setCameraStatus(prev => ({
                 ...prev,
                 [updateTargetId]: {
+                  ...(prev[updateTargetId] || {}),
                   cameraConnected: true,
                   lastUpdate: new Date().toISOString(),
-                  vehicleCount: updateData.vehicle_count || 0,
+                  vehicleCount: countedVehicles,
+                  countedVehicles,
+                  detected: Number(updateData.detected ?? updateData.vehicle_count ?? 0) || 0,
+                  vehicleCounts: updateData.vehicle_counts || prev[updateTargetId]?.vehicleCounts || {},
+                  cameraSource: updateData.cameraSource || "USB_WEBCAM",
                   processedFrame: updateData.processed_frame || null,
                   timestamp: updateData.timestamp
                 }
               }));
+
+              persistTrafficCount(updateTargetId, updateData);
             }
           } catch (e) {
             console.error('WS message parse error:', e);
@@ -492,6 +575,8 @@ export default function TrafficCameraMonitor() {
         (snapshot) => {
           const data = snapshot.docs.map(doc => {
             const docData = doc.data();
+            const countedVehicles = toTrafficCount(docData);
+            const lastUpdated = toIsoString(docData.lastUpdated);
             
             let coords = null;
             if (docData.coordinates) {
@@ -507,11 +592,37 @@ export default function TrafficCameraMonitor() {
               coordinates: coords,
               description: docData.description || "",
               status: docData.status || "online",
-              createdAt: docData.createdAt
+              createdAt: docData.createdAt,
+              firebaseRealtimeData: {
+                cameraConnected: !!lastUpdated,
+                lastUpdate: lastUpdated,
+                timestamp: lastUpdated,
+                vehicleCount: countedVehicles,
+                countedVehicles,
+                detected: Number(docData.detected ?? docData.vehicleCount ?? 0) || 0,
+                vehicleCounts: docData.vehicleCounts || {},
+                cameraSource: docData.cameraSource || null
+              }
             };
           });
           
           setTrafficCameras(data);
+          setCameraStatus(prev => {
+            const next = { ...prev };
+
+            data.forEach((camera) => {
+              next[camera.id] = {
+                ...(prev[camera.id] || {}),
+                ...(camera.firebaseRealtimeData || {}),
+                processedFrame: prev[camera.id]?.processedFrame || null,
+                cameraConnected: isStatusFresh(camera.firebaseRealtimeData)
+                  || prev[camera.id]?.cameraConnected
+                  || false,
+              };
+            });
+
+            return next;
+          });
           setLoading(false);
         },
         (error) => {
@@ -523,7 +634,8 @@ export default function TrafficCameraMonitor() {
       return () => unsubscribe();
     } catch (error) {
       console.error("Firebase connection error:", error);
-      setLoading(false);
+      const failTimer = setTimeout(() => setLoading(false), 0);
+      return () => clearTimeout(failTimer);
     }
   }, []);
 
@@ -547,11 +659,11 @@ export default function TrafficCameraMonitor() {
   // Get cameras with real-time status
   const camerasWithStatus = trafficCameras.map(camera => ({
     ...camera,
-    cameraConnected: cameraStatus[camera.id]?.cameraConnected || false,
+    cameraConnected: isStatusFresh(cameraStatus[camera.id]),
     realTimeData: cameraStatus[camera.id] || null
   }));
 
-  const connectedCount = Object.values(cameraStatus).filter(s => s.cameraConnected).length;
+  const connectedCount = Object.values(cameraStatus).filter(isStatusFresh).length;
 
   if (loading) {
     return (

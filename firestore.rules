@@ -139,9 +139,20 @@ service cloud.firestore {
     match /traffic-cameras/{cameraId} {
       allow read: if true;
       allow write: if isAdmin();
+      allow create: if request.auth == null
+        && request.resource.data.keys().hasOnly([
+          'vehicleCount',
+          'countedVehicles',
+          'vehicleCounts',
+          'counted',
+          'detected',
+          'lastUpdated',
+          'cameraSource'
+        ]);
       allow update: if request.auth == null
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'vehicleCount',
+          'countedVehicles',
           'vehicleCounts',
           'counted',
           'detected',

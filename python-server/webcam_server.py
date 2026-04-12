@@ -41,6 +41,15 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import uvicorn
 import httpx
 
+try:
+    import firebase_admin
+    from firebase_admin import credentials as firebase_credentials
+    from firebase_admin import firestore as admin_firestore
+except ImportError:
+    firebase_admin = None
+    firebase_credentials = None
+    admin_firestore = None
+
 # Keep console logging safe on Windows code pages.
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -76,6 +85,33 @@ FIREBASE_CONFIG = {
 }
 
 FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_CONFIG['projectId']}/databases/(default)/documents"
+firebase_admin_initialized = False
+firestore_admin_db = None
+
+if firebase_admin and firebase_credentials and admin_firestore:
+    try:
+        if not firebase_admin._apps:
+            cred_path = os.getenv("FIREBASE_CREDENTIALS", "").strip()
+            if cred_path:
+                candidate = Path(cred_path)
+                if not candidate.is_absolute():
+                    candidate = (Path(__file__).parent / candidate).resolve()
+            else:
+                candidate = (Path(__file__).parent / "firebase-credentials.json").resolve()
+
+            if candidate.exists():
+                firebase_admin.initialize_app(firebase_credentials.Certificate(str(candidate)))
+                print(f"✅ Firebase Admin initialized for webcam server: {candidate}")
+            else:
+                print(f"⚠️ Firebase Admin credentials not found for webcam server: {candidate}")
+
+        if firebase_admin._apps:
+            firestore_admin_db = admin_firestore.client()
+            firebase_admin_initialized = True
+    except Exception as e:
+        print(f"⚠️ Firebase Admin init failed in webcam server: {e}")
+        firestore_admin_db = None
+        firebase_admin_initialized = False
 
 # ==================== YOLOV8 AI DETECTION ====================
 
@@ -781,8 +817,8 @@ webcam_manager = WebcamManager()
 if ANPR_AVAILABLE:
     try:
         anpr_config = ANPRConfig(
-            vehicle_confidence=0.25,
-            plate_confidence=0.3,
+            vehicle_confidence=0.18,
+            plate_confidence=0.25,
             use_paddle_ocr=True,
             use_easyocr=True,
             enable_tracking=True,
@@ -885,12 +921,30 @@ SNAPSHOT_LOG_INTERVAL_SECONDS = _env_float_safe("CITYFLUX_SNAPSHOT_LOG_INTERVAL_
 BOOKING_FETCH_ERROR_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_BOOKING_FETCH_ERROR_BACKOFF_SECONDS", 8.0)
 PARKING_UPDATE_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_PARKING_UPDATE_TIMEOUT_SECONDS", 4.0)
 TRAFFIC_UPDATE_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_TRAFFIC_UPDATE_TIMEOUT_SECONDS", 4.0)
+FIREBASE_HTTP_CONNECT_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_CONNECT_TIMEOUT_SECONDS", 12.0)
+FIREBASE_HTTP_READ_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_READ_TIMEOUT_SECONDS", 10.0)
+FIREBASE_HTTP_WRITE_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_WRITE_TIMEOUT_SECONDS", 10.0)
+FIREBASE_HTTP_POOL_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_POOL_TIMEOUT_SECONDS", 5.0)
+FIREBASE_HTTP_RETRY_ATTEMPTS = max(1, _env_int_safe("CITYFLUX_FIREBASE_RETRY_ATTEMPTS", 2))
 UNBOOKED_VIOLATION_POST_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_UNBOOKED_VIOLATION_POST_TIMEOUT_SECONDS", 12.0)
 STORAGE_UPLOAD_TIMEOUT_SECONDS = _env_float_safe("CITYFLUX_STORAGE_UPLOAD_TIMEOUT_SECONDS", 8.0)
 FIREBASE_WRITE_ERROR_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_WRITE_ERROR_BACKOFF_SECONDS", 10.0)
 firebase_backoff_until: Dict[str, float] = {}
 FIREBASE_NETWORK_BACKOFF_SECONDS = _env_float_safe("CITYFLUX_FIREBASE_NETWORK_BACKOFF_SECONDS", 20.0)
 firebase_network_backoff_until: float = 0.0
+
+
+def render_live_preview_frame(frame: np.ndarray, detections: List[dict], camera_name: str = "TRAFFIC CAMERA") -> np.ndarray:
+    """Render traffic detections with the same HUD style used elsewhere in the webcam server."""
+    overlay_info = {
+        "mode": "TRAFFIC",
+        "name": camera_name,
+        "total_slots": 0,
+        "occupied": len(detections or []),
+        "available": 0,
+        "booking_sync_ready": True,
+    }
+    return parking_ai.draw_overlay(frame, detections or [], overlay_info)
 
 
 def preprocess_for_detection(frame: np.ndarray) -> np.ndarray:
@@ -977,6 +1031,49 @@ def _set_global_firebase_network_backoff(duration_seconds: float, now_ts: Option
     global firebase_network_backoff_until
     ts = time.time() if now_ts is None else now_ts
     firebase_network_backoff_until = ts + max(1.0, float(duration_seconds))
+
+
+def _firebase_http_timeout(total_timeout_seconds: float) -> httpx.Timeout:
+    total = max(1.0, float(total_timeout_seconds))
+    return httpx.Timeout(
+        connect=max(FIREBASE_HTTP_CONNECT_TIMEOUT_SECONDS, min(total + 4.0, 20.0)),
+        read=max(FIREBASE_HTTP_READ_TIMEOUT_SECONDS, total),
+        write=max(FIREBASE_HTTP_WRITE_TIMEOUT_SECONDS, total),
+        pool=FIREBASE_HTTP_POOL_TIMEOUT_SECONDS,
+    )
+
+
+async def _firebase_request(method: str, url: str, *, json_payload: Optional[dict] = None,
+                            timeout_seconds: float = 10.0) -> httpx.Response:
+    """Run a Firebase REST request with slightly more tolerant network settings.
+
+    Important: ignore broken proxy env vars for direct Firebase access.
+    Some Windows environments expose HTTP(S)_PROXY pointing at a dead local port,
+    which causes Firestore writes to fail with ConnectTimeout.
+    """
+    last_error: Optional[Exception] = None
+
+    for attempt in range(FIREBASE_HTTP_RETRY_ATTEMPTS):
+        try:
+            async with httpx.AsyncClient(
+                timeout=_firebase_http_timeout(timeout_seconds),
+                http2=False,
+                trust_env=False,
+            ) as client:
+                response = await client.request(method, url, json=json_payload)
+                return response
+        except Exception as e:
+            last_error = e
+            if attempt + 1 >= FIREBASE_HTTP_RETRY_ATTEMPTS:
+                raise
+            if _is_network_timeout_error(e):
+                await asyncio.sleep(0.6 * (attempt + 1))
+            else:
+                raise
+
+    if last_error:
+        raise last_error
+    raise RuntimeError("Firebase request failed without an error")
 
 
 def _throttled_snapshot_log(camera_id: str, message: str, now_ts: float) -> None:
@@ -2822,7 +2919,13 @@ async def fetch_traffic_cameras():
                     cameras.append({
                         "id": doc_id,
                         "name": get_val(fields.get("name")) or "Camera",
-                        "location": get_val(fields.get("location")) or ""
+                        "location": get_val(fields.get("location")) or "",
+                        "countedVehicles": int(
+                            get_val(fields.get("countedVehicles"))
+                            or get_val(fields.get("counted"))
+                            or get_val(fields.get("vehicleCount"))
+                            or 0
+                        ),
                     })
                 
                 return cameras
@@ -2900,10 +3003,32 @@ async def update_traffic_in_firebase(camera_id: str, vehicle_count: int, vehicle
         if int_v > 0:
             cleaned_vehicle_counts[str(k)] = {"integerValue": str(int_v)}
 
+    normalized_count = max(0, int(vehicle_count or 0))
+    admin_vehicle_counts = {str(k): int(v.get("integerValue", 0)) for k, v in cleaned_vehicle_counts.items()}
+
+    if firebase_admin_initialized and firestore_admin_db is not None:
+        try:
+            def _write_admin() -> None:
+                firestore_admin_db.collection("traffic-cameras").document(str(camera_id)).set({
+                    "vehicleCount": normalized_count,
+                    "countedVehicles": normalized_count,
+                    "vehicleCounts": admin_vehicle_counts,
+                    "counted": normalized_count,
+                    "detected": normalized_count,
+                    "lastUpdated": datetime.now().isoformat(),
+                    "cameraSource": "USB_WEBCAM",
+                }, merge=True)
+
+            await asyncio.to_thread(_write_admin)
+            return
+        except Exception as e:
+            print(f"Firebase Admin traffic update fallback [{camera_id}]: {type(e).__name__}: {e!r}")
+
     try:
         url = (
             f"{FIRESTORE_URL}/traffic-cameras/{quote(str(camera_id), safe='')}?key={FIREBASE_CONFIG['apiKey']}"
             "&updateMask.fieldPaths=vehicleCount"
+            "&updateMask.fieldPaths=countedVehicles"
             "&updateMask.fieldPaths=vehicleCounts"
             "&updateMask.fieldPaths=counted"
             "&updateMask.fieldPaths=detected"
@@ -2913,20 +3038,25 @@ async def update_traffic_in_firebase(camera_id: str, vehicle_count: int, vehicle
 
         payload = {
             "fields": {
-                "vehicleCount": {"integerValue": str(max(0, int(vehicle_count or 0)))},
+                "vehicleCount": {"integerValue": str(normalized_count)},
+                "countedVehicles": {"integerValue": str(normalized_count)},
                 "vehicleCounts": {"mapValue": {"fields": cleaned_vehicle_counts}},
-                "counted": {"integerValue": str(max(0, int(vehicle_count or 0)))},
-                "detected": {"integerValue": str(max(0, int(vehicle_count or 0)))},
+                "counted": {"integerValue": str(normalized_count)},
+                "detected": {"integerValue": str(normalized_count)},
                 "lastUpdated": {"stringValue": datetime.now().isoformat()},
                 "cameraSource": {"stringValue": "USB_WEBCAM"},
             }
         }
 
-        async with httpx.AsyncClient(timeout=TRAFFIC_UPDATE_TIMEOUT_SECONDS) as client:
-            response = await client.patch(url, json=payload)
-            if response.status_code not in [200, 201]:
-                _set_firebase_backoff("traffic_update", camera_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
-                print(f"Firebase traffic update error [{camera_id}]: HTTP {response.status_code} {response.text[:160]}")
+        response = await _firebase_request(
+            "PATCH",
+            url,
+            json_payload=payload,
+            timeout_seconds=TRAFFIC_UPDATE_TIMEOUT_SECONDS,
+        )
+        if response.status_code not in [200, 201]:
+            _set_firebase_backoff("traffic_update", camera_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
+            print(f"Firebase traffic update error [{camera_id}]: HTTP {response.status_code} {response.text[:160]}")
     except Exception as e:
         _set_firebase_backoff("traffic_update", camera_id, FIREBASE_WRITE_ERROR_BACKOFF_SECONDS, now_ts)
         if _is_network_timeout_error(e):
@@ -3977,16 +4107,24 @@ WEBCAM_CONTROL_HTML = """
                 const data = JSON.parse(event.data);
                 console.log('WebSocket message:', data);
                 
-                // Handle detection updates (both parking_update and detection_update)
-                if (data.type === 'detection_update' || data.type === 'parking_update') {
+                // Handle live detection updates from parking and traffic flows.
+                if (data.type === 'detection_update' || data.type === 'parking_update' || data.type === 'traffic_update') {
                     // Only apply stats for the currently previewed stream to prevent cross-camera drift.
                     if (currentStreamId && data.camera_id !== currentStreamId && data.target_id !== currentStreamId) {
                         return;
                     }
 
                     // Update vehicle count with animation
+                    const liveVehicleCount =
+                        data.counted_vehicles
+                        ?? data.countedVehicles
+                        ?? data.counted
+                        ?? data.vehicle_count
+                        ?? data.vehicleCount
+                        ?? data.detected
+                        ?? 0;
                     const vehicleCountEl = document.getElementById('vehicleCount');
-                    vehicleCountEl.textContent = data.vehicle_count || 0;
+                    vehicleCountEl.textContent = liveVehicleCount;
                     vehicleCountEl.classList.add('updating');
                     setTimeout(() => vehicleCountEl.classList.remove('updating'), 500);
                     
@@ -4125,6 +4263,7 @@ async def process_webcam_frames():
                 booking_validation_active = False
                 unbooked_plates_in_frame: List[dict] = []
                 booking_sync_ready = False
+                visible_detections: List[dict] = []
                 
                 # ==================== ANPR ENABLED FOR BOTH MODES ====================
                 if ANPR_AVAILABLE and anpr_pipeline:
@@ -4360,9 +4499,9 @@ async def process_webcam_frames():
                             cv2.putText(processed_frame, f"VIOLATION: {over_count} EXTRA VEHICLES", (15, 28),
                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
                     else:
-                        for det in detections:
+                        for det in visible_detections:
                             det["color"] = "#00FF00"
-                        processed_frame = render_live_preview_frame(frame, detections)
+                        processed_frame = render_live_preview_frame(frame, visible_detections, target_name)
                     
                     # Build update data
                     update_data = {
@@ -4371,6 +4510,7 @@ async def process_webcam_frames():
                         "target_id": target_id,
                         "mode": mode,
                         "vehicle_count": actual_vehicle_count,
+                        "counted_vehicles": actual_vehicle_count,
                         "counted": actual_vehicle_count,
                         "detected": actual_vehicle_count,
                         "vehicle_counts": vehicle_counts,
@@ -4441,35 +4581,44 @@ async def process_webcam_frames():
                     # Check violation status
                     is_violation = actual_vehicle_count > total_slots
                     over_count = max(0, actual_vehicle_count - total_slots)
-                    
-                    overlay_info = {
-                        "mode": mode.upper(),
-                        "name": target_name,
-                        "total_slots": total_slots,
-                        "occupied": occupied,
-                        "available": available,
-                        "booking_sync_ready": False,
-                        "is_violation": is_violation,
-                        "over_count": over_count
-                    }
-                    
-                    processed_frame = parking_ai.draw_overlay(frame, detections, overlay_info)
-                    
-                    # Draw violation warning if over capacity
-                    if is_violation:
-                        h, w = processed_frame.shape[:2]
-                        overlay = processed_frame.copy()
-                        cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 200), -1)
-                        cv2.addWeighted(overlay, 0.8, processed_frame, 0.2, 0, processed_frame)
-                        cv2.putText(processed_frame, f"VIOLATION: {over_count} EXTRA VEHICLES", (15, 28),
-                                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-                    
+
+                    visible_detections = detections
+                    if mode == "parking":
+                        overlay_info = {
+                            "mode": mode.upper(),
+                            "name": target_name,
+                            "total_slots": total_slots,
+                            "occupied": occupied,
+                            "available": available,
+                            "booking_sync_ready": False,
+                            "is_violation": is_violation,
+                            "over_count": over_count
+                        }
+
+                        processed_frame = parking_ai.draw_overlay(frame, detections, overlay_info)
+
+                        # Draw violation warning if over capacity
+                        if is_violation:
+                            h, w = processed_frame.shape[:2]
+                            overlay = processed_frame.copy()
+                            cv2.rectangle(overlay, (0, 0), (w, 40), (0, 0, 200), -1)
+                            cv2.addWeighted(overlay, 0.8, processed_frame, 0.2, 0, processed_frame)
+                            cv2.putText(processed_frame, f"VIOLATION: {over_count} EXTRA VEHICLES", (15, 28),
+                                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                    else:
+                        for det in visible_detections:
+                            det["color"] = "#00FF00"
+                        processed_frame = render_live_preview_frame(frame, visible_detections, target_name)
+
                     update_data = {
-                        "type": "detection_update",
+                        "type": "parking_update" if mode == "parking" else "traffic_update",
                         "camera_id": camera_id,
                         "target_id": target_id,
                         "mode": mode,
                         "vehicle_count": actual_vehicle_count,
+                        "counted_vehicles": actual_vehicle_count,
+                        "counted": actual_vehicle_count,
+                        "detected": actual_vehicle_count,
                         "occupied": occupied,
                         "available": available,
                         "total_slots": total_slots,
@@ -4513,7 +4662,7 @@ async def process_webcam_frames():
                 update_data["data"] = update_data.copy()
 
                 # Keep latest detections for smooth preview overlays.
-                preview_detections = visible_detections if ANPR_AVAILABLE and anpr_pipeline and mode == "parking" else detections
+                preview_detections = visible_detections or detections
                 latest_detections[target_id] = preview_detections
                 latest_detections[camera_id] = preview_detections
                 

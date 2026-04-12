@@ -80,8 +80,17 @@ function LiveStream({
             
             // Filter updates for this camera
             if (data.camera_id === `${mode}_${parkingId}` || data.target_id === parkingId) {
+              const liveVehicleCount =
+                data.counted_vehicles
+                ?? data.countedVehicles
+                ?? data.counted
+                ?? data.vehicle_count
+                ?? data.vehicleCount
+                ?? data.detected
+                ?? 0;
+
               setStats({
-                vehicleCount: data.vehicle_count || 0,
+                vehicleCount: liveVehicleCount,
                 occupied: data.occupied || 0,
                 available: data.available || 0,
                 totalSlots: data.total_slots || 0,
