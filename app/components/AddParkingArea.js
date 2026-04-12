@@ -9,7 +9,7 @@ import {
 import dynamic from "next/dynamic";
 
 // Dynamic import for map component (no SSR)
-const LocationPickerMap = dynamic(() => import("./LocationPickerMap"), {
+const LocationPickerMap = dynamic(() => import("./GoogleLocationPicker"), {
   ssr: false,
   loading: () => (
     <div className="h-64 bg-gray-100 rounded-lg flex items-center justify-center">
