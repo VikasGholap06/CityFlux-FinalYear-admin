@@ -22,6 +22,7 @@ import {
   Navigation,
   Map
 } from "lucide-react";
+import { usePersistentState } from "./usePersistentState";
 
 // Python Server URL
 // Main backend API server (FastAPI) - runs on port 8000
@@ -436,9 +437,9 @@ function AddTrafficCameraModal({ isOpen, onClose, onSave, editCamera = null }) {
 export default function TrafficCameraMonitor() {
   const [trafficCameras, setTrafficCameras] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedCamera, setSelectedCamera] = useState(null);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [editCamera, setEditCamera] = useState(null);
+  const [selectedCamera, setSelectedCamera] = usePersistentState("traffic-cctv.selectedCamera", null);
+  const [showAddModal, setShowAddModal] = usePersistentState("traffic-cctv.showAddModal", false);
+  const [editCamera, setEditCamera] = usePersistentState("traffic-cctv.editCamera", null);
   const [wsConnected, setWsConnected] = useState(false);
   const [cameraStatus, setCameraStatus] = useState({});
   const wsRef = useRef(null);

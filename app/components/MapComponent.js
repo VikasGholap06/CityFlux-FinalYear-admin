@@ -1,8 +1,8 @@
 "use client";
-
 import { useEffect, useMemo, useRef, useState } from "react";
 import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "../../services/firebase";
+import dummyLiveUsers from "../data/dummyLiveUsers.json";
 
 const SOLAPUR_CENTER = { lat: 17.6599, lng: 75.9064 };
 
@@ -112,10 +112,12 @@ export default function MapComponent() {
   const filteredReports = useMemo(() => {
     if (filter === "all") return reports;
     if (filter === "parking_areas") return [];
+    if (filter === "live_users") return [];
     return reports.filter((r) => r.type === filter);
   }, [reports, filter]);
 
   const showParkingAreas = filter === "all" || filter === "parking_areas";
+  const showLiveUsers = filter === "all" || filter === "live_users";
 
   useEffect(() => {
     if (!mapReady || !mapRef.current || !window.google?.maps) return;
@@ -198,6 +200,62 @@ export default function MapComponent() {
       }
     }
 
+    if (showLiveUsers) {
+      const users = Array.isArray(dummyLiveUsers) ? dummyLiveUsers : [];
+      for (const user of users) {
+        if (!isValidCoordinate(user.lat, user.lng)) continue;
+
+        const position = { lat: Number(user.lat), lng: Number(user.lng) };
+        const marker = new window.google.maps.Marker({
+          position,
+          map: mapRef.current,
+          title: user.name || "Live User",
+          label: {
+            text: String(user.name || "U").trim().charAt(0).toUpperCase(),
+            color: "#ffffff",
+            fontWeight: "700",
+          },
+          icon: {
+            path: window.google.maps.SymbolPath.CIRCLE,
+            fillColor: "#0ea5e9",
+            fillOpacity: 1,
+            strokeColor: "#ffffff",
+            strokeWeight: 2,
+            scale: 9,
+          },
+        });
+
+        const infoWindow = new window.google.maps.InfoWindow({
+          content: buildLiveUserInfoHtml(user),
+        });
+
+        marker.addListener("click", () => infoWindow.open({ map: mapRef.current, anchor: marker }));
+        nextMarkers.push(marker);
+        bounds.extend(position);
+        hasMarkers = true;
+      }
+    }
+
+    if (!hasMarkers) {
+      const marker = new window.google.maps.Marker({
+        position: SOLAPUR_CENTER,
+        map: mapRef.current,
+        title: "Solapur Center",
+        label: { text: "S", color: "#ffffff", fontWeight: "700" },
+        icon: {
+          path: window.google.maps.SymbolPath.CIRCLE,
+          fillColor: "#2563eb",
+          fillOpacity: 1,
+          strokeColor: "#ffffff",
+          strokeWeight: 2,
+          scale: 10,
+        },
+      });
+      nextMarkers.push(marker);
+      bounds.extend(SOLAPUR_CENTER);
+      hasMarkers = true;
+    }
+
     markersRef.current = nextMarkers;
 
     if (!hasInitializedViewportRef.current) {
@@ -206,7 +264,7 @@ export default function MapComponent() {
       }
       hasInitializedViewportRef.current = true;
     }
-  }, [filteredReports, parkingAreas, showParkingAreas, mapReady]);
+  }, [filteredReports, parkingAreas, showParkingAreas, showLiveUsers, mapReady]);
 
   return (
     <div>
@@ -256,6 +314,14 @@ export default function MapComponent() {
           style={{ background: filter === "parking_areas" ? "#10b981" : "#64748b" }}
         >
           🅿 Parking Areas ({parkingAreas.length})
+        </button>
+
+        <button
+          onClick={() => setFilter("live_users")}
+          className={`primary-btn ${filter === "live_users" ? "active" : ""}`}
+          style={{ background: filter === "live_users" ? "#0ea5e9" : "#64748b" }}
+        >
+          👤 Live Users ({Array.isArray(dummyLiveUsers) ? dummyLiveUsers.length : 0})
         </button>
       </div>
 
@@ -359,6 +425,29 @@ function buildParkingInfoHtml(area, occupancyRate) {
       <div style="font-size:11px;color:#64748b">
         📍 ${Number(area.location?.lat || 0).toFixed(4)}, ${Number(area.location?.lng || 0).toFixed(4)}
       </div>
+    </div>
+  `;
+}
+
+function buildLiveUserInfoHtml(user) {
+  const name = escapeHtml(user.name || "Live User");
+  const speed = Number(user.speed) || 0;
+  const heading = Number(user.heading) || 0;
+  const uid = escapeHtml(user.id || "");
+
+  return `
+    <div style="width:230px">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <div style="width:30px;height:30px;border-radius:50%;background:#0ea5e9;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700">
+          ${name.charAt(0).toUpperCase()}
+        </div>
+        <div>
+          <h3 style="margin:0;font-size:14px">${name}</h3>
+          <p style="margin:0;color:#64748b;font-size:11px">${uid}</p>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px"><span>Speed:</span><strong>${speed} km/h</strong></div>
+      <div style="display:flex;justify-content:space-between"><span>Heading:</span><strong>${heading.toFixed(1)}°</strong></div>
     </div>
   `;
 }

@@ -35,6 +35,7 @@ import {
   findOwnerContactByVehicle,
   normalizeVehicleNumber
 } from "../../services/violationService";
+import { usePersistentState } from "./usePersistentState";
 
 // Python Server URL - Use HTTPS since server runs with SSL
 // Main backend API server (FastAPI) - runs on port 8000
@@ -845,13 +846,13 @@ function RaiseViolationModal({
 export default function CameraMonitor() {
   const [parkingAreas, setParkingAreas] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedCamera, setSelectedCamera] = useState(null);
-  const [viewMode, setViewMode] = useState("grid"); // grid or list
-  const [activeTab, setActiveTab] = useState("cameras"); // "cameras" or "slots"
+  const [selectedCamera, setSelectedCamera] = usePersistentState("parking-cctv.selectedCamera", null);
+  const [viewMode, setViewMode] = usePersistentState("parking-cctv.viewMode", "grid"); // grid or list
+  const [activeTab, setActiveTab] = usePersistentState("parking-cctv.activeTab", "cameras"); // "cameras" or "slots"
   const [wsConnected, setWsConnected] = useState(false);
   const [cameraStatus, setCameraStatus] = useState({}); // Track which cameras have mobile connected
   const [violationAlert, setViolationAlert] = useState(null); // Track active violation alert
-  const [zoneSearch, setZoneSearch] = useState("");
+  const [zoneSearch, setZoneSearch] = usePersistentState("parking-cctv.zoneSearch", "");
   const [zoneBookingsByParking, setZoneBookingsByParking] = useState({});
   const [bookingsSyncReady, setBookingsSyncReady] = useState(false);
   const [raiseModalOpen, setRaiseModalOpen] = useState(false);

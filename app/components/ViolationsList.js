@@ -26,6 +26,7 @@ import {
   VIOLATION_STATUS,
   ACTION_TYPES
 } from "../../services/violationService";
+import { usePersistentState } from "./usePersistentState";
 
 const VIOLATION_TYPE_LABELS = {
   over_capacity: { label: "Over Capacity", color: "bg-red-100 text-red-700", icon: "🚫" },
@@ -63,9 +64,9 @@ const NOTIFICATION_LABELS = {
 export default function ViolationsList() {
   const [violations, setViolations] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedViolation, setSelectedViolation] = useState(null);
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [showFilters, setShowFilters] = useState(false);
+  const [selectedViolation, setSelectedViolation] = usePersistentState("violations.selectedViolation", null);
+  const [statusFilter, setStatusFilter] = usePersistentState("violations.statusFilter", "all");
+  const [showFilters, setShowFilters] = usePersistentState("violations.showFilters", false);
 
   useEffect(() => {
     const unsubscribe = listenViolations((data) => {

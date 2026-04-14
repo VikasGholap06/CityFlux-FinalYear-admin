@@ -14,12 +14,13 @@ import {
   X,
   ExternalLink
 } from "lucide-react";
+import { usePersistentState } from "./usePersistentState";
 
 export default function ReportsTable(){
 
   const [reports, setReports] = useState([]);
-  const [selectedReport, setSelectedReport] = useState(null);
-  const [filter, setFilter] = useState("all");
+  const [selectedReport, setSelectedReport] = usePersistentState("reports.selectedReport", null);
+  const [filter, setFilter] = usePersistentState("reports.filter", "all");
 
   useEffect(()=>{
     const unsubscribe = listenReports((data)=>{

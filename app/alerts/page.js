@@ -9,11 +9,12 @@ import Sidebar from "../components/Sidebar";
 import AlertBroadcaster from "../components/AlertBroadcaster";
 import AIChat from "../components/AIChat";
 import ViolationsList from "../components/ViolationsList";
+import { usePersistentState } from "../components/usePersistentState";
 
 export default function AlertsPage(){
 
 const [loading, setLoading] = useState(true);
-const [activeTab, setActiveTab] = useState("violations");
+const [activeTab, setActiveTab] = usePersistentState("alerts.activeTab", "violations");
 const router = useRouter();
 
 useEffect(() => {
