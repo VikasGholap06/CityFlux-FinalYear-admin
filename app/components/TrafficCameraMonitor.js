@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef } from "react";
 import { collection, onSnapshot, addDoc, deleteDoc, doc, updateDoc, setDoc, GeoPoint, serverTimestamp } from "firebase/firestore";
 import { db } from "../../services/firebase";
+import GoogleLocationPicker from "./GoogleLocationPicker";
 import { 
   Camera, 
   Video, 
@@ -62,49 +63,11 @@ function isStatusFresh(status) {
   return (Date.now() - ts) <= TRAFFIC_CAMERA_STALE_MS;
 }
 
-// Simple Map Component using iframe (no external dependencies)
+// Shared Google Maps picker for traffic camera setup
 function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
   const [lat, setLat] = useState(selectedLat || "19.8762");
   const [lng, setLng] = useState(selectedLng || "75.3433");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [searchResults, setSearchResults] = useState([]);
 
-  const handleSearch = async () => {
-    if (!searchQuery.trim()) return;
-    setSearching(true);
-    setSearchResults([]);
-    try {
-      const response = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-          searchQuery + ", Maharashtra, India"
-        )}&limit=5`
-      );
-      const data = await response.json();
-      if (data.length > 0) {
-        setSearchResults(data);
-      } else {
-        alert("No results found. Try a different search term.");
-      }
-    } catch (error) {
-      console.error("Search error:", error);
-      alert("Search failed. Please try again.");
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  const handleSelectResult = (result) => {
-    const newLat = result.lat;
-    const newLng = result.lon;
-    setLat(newLat);
-    setLng(newLng);
-    onLocationSelect(parseFloat(newLat), parseFloat(newLng));
-    setSearchResults([]);
-    setSearchQuery(result.display_name.split(",")[0]);
-  };
-
-  // Update parent when lat/lng changes manually
   useEffect(() => {
     if (lat && lng && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lng))) {
       const timer = setTimeout(() => {
@@ -116,46 +79,16 @@ function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
 
   return (
     <div className="space-y-3">
-      {/* Search */}
-      <div className="space-y-2">
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-            placeholder="Search place (e.g., Kranti Chowk, Station Road)"
-            className="flex-1 px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500"
-          />
-          <button
-            type="button"
-            onClick={handleSearch}
-            disabled={searching}
-            className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
-          >
-            {searching ? "Searching..." : "Search"}
-          </button>
-        </div>
+      <GoogleLocationPicker
+        onLocationSelect={(nextLat, nextLng) => {
+          setLat(String(nextLat));
+          setLng(String(nextLng));
+          onLocationSelect(nextLat, nextLng);
+        }}
+        selectedLocation={[parseFloat(lat), parseFloat(lng)]}
+        height={250}
+      />
 
-        {/* Search Results */}
-        {searchResults.length > 0 && (
-          <div className="border rounded-lg max-h-40 overflow-y-auto bg-white">
-            {searchResults.map((result, index) => (
-              <button
-                key={index}
-                type="button"
-                onClick={() => handleSelectResult(result)}
-                className="w-full px-3 py-2 text-left hover:bg-blue-50 border-b last:border-0 text-sm"
-              >
-                <p className="font-medium text-gray-800">{result.display_name.split(",")[0]}</p>
-                <p className="text-xs text-gray-500">{result.display_name.split(",").slice(1, 3).join(", ")}</p>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Current Location Display */}
       <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
         <div className="flex items-center gap-2 mb-2">
           <MapPin className="w-4 h-4 text-blue-600" />
@@ -173,26 +106,6 @@ function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
         </div>
       </div>
 
-      {/* Map iframe */}
-      <div className="border rounded-lg overflow-hidden">
-        <iframe
-          src={`https://www.openstreetmap.org/export/embed.html?bbox=${parseFloat(lng)-0.01}%2C${parseFloat(lat)-0.01}%2C${parseFloat(lng)+0.01}%2C${parseFloat(lat)+0.01}&layer=mapnik&marker=${lat}%2C${lng}`}
-          width="100%"
-          height="250"
-          style={{ border: 0 }}
-          title="Location Map"
-        />
-        <a
-          href={`https://www.openstreetmap.org/?mlat=${lat}&mlon=${lng}#map=15/${lat}/${lng}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="block w-full bg-gray-50 text-center py-2 text-xs text-blue-600 hover:bg-gray-100"
-        >
-          View Larger Map →
-        </a>
-      </div>
-
-      {/* Manual coordinates */}
       <div className="grid grid-cols-2 gap-3">
         <div>
           <label className="block text-xs font-medium text-gray-700 mb-1">Latitude</label>
@@ -217,7 +130,7 @@ function SimpleMapPicker({ onLocationSelect, selectedLat, selectedLng }) {
       </div>
 
       <p className="text-xs text-gray-500 text-center">
-        💡 Search for a place or manually enter coordinates above
+        Use Google Maps search, click on the map, or enter coordinates manually
       </p>
     </div>
   );
@@ -974,3 +887,4 @@ export default function TrafficCameraMonitor() {
     </div>
   );
 }
+

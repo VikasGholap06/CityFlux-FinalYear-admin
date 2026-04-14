@@ -39,7 +39,7 @@ A comprehensive Smart City Management System for real-time monitoring, citizen c
 - Professional government UI theme
 
 ### 🗺️ Smart City Map
-- Interactive Leaflet map with OpenStreetMap
+- Interactive Google Maps integration
 - Cluster markers for reports
 - Color-coded by status (Orange/Blue/Green)
 - Real-time location tracking
@@ -94,9 +94,7 @@ A comprehensive Smart City Management System for real-time monitoring, citizen c
   - Cloud Messaging
 
 **Mapping:**
-- Leaflet 1.9.4
-- React Leaflet 5.0.0
-- React Leaflet Cluster 4.0.0
+- Google Maps JavaScript API
 
 **AI:**
 - OpenAI API 4.70.0 (GPT-4)
@@ -208,7 +206,7 @@ listenReports((data) => {
 ```
 
 **Features:**
-- OpenStreetMap tiles
+- Google Maps tiles
 - Marker clustering
 - Color-coded markers
 - Report popups
