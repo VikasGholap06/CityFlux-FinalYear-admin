@@ -4,7 +4,7 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // ─────────────────────────────────────────────────────────
-    // Helper: get current user's role from the users collection
+    // Helper Functions
     // ─────────────────────────────────────────────────────────
     function isAuthenticated() {
       return request.auth != null;
@@ -13,7 +13,7 @@ service cloud.firestore {
     function getUserRole() {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid))
         ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
-        : 'citizen'; // Default to citizen if user document doesn't exist yet
+        : 'citizen';
     }
 
     function isCitizen() {
@@ -29,82 +29,67 @@ service cloud.firestore {
     }
 
     // Camera server reads bookings without Firebase Auth.
-    // Keep this narrow to reduce data exposure.
+    // Kept narrow to reduce data exposure.
     function isCameraBookingReadAllowed() {
-      // IMPORTANT:
-      // Keep this query-safe for unauthenticated runQuery reads used by camera server.
-      // Extra field/type checks here can make collection queries fail with PERMISSION_DENIED.
       return resource.data.status == 'CONFIRMED'
         || resource.data.status == 'confirmed'
         || resource.data.status == 'Confirmed';
     }
 
+
     // ═══════════════════════════════════════════════════════════
     // 🔐 USERS COLLECTION
-    // - Only authenticated users can access
     // - A user can read and write ONLY their own document
-    // - No user can modify another user's profile
+    // - Admin can read all users
     // ═══════════════════════════════════════════════════════════
     match /users/{userId} {
-
-      // user apna profile read/write kar sakta hai
       allow read, write: if isAuthenticated()
         && request.auth.uid == userId;
 
-      // admin dashboard sab users read kar sakta hai
       allow read: if isAdmin();
 
       // ── Notifications sub-collection ──
-      // Each user can only read/write their own notifications
       match /notifications/{notificationId} {
         allow read, write: if isAuthenticated()
           && request.auth.uid == userId;
       }
 
       // ── Saved Places sub-collection ──
-      // Each user can only read/write their own saved places
       match /saved_places/{placeId} {
         allow read, write: if isAuthenticated()
           && request.auth.uid == userId;
       }
     }
 
+
     // ═══════════════════════════════════════════════════════════
     // 📝 REPORTS COLLECTION
-    // - Any authenticated user can create a new report
-    //   (userId field must match their auth uid)
-    // - All authenticated users can read reports
-    // - Citizens can edit (update) ONLY their own reports
-    // - Traffic Police can update ONLY the status field
-    // - No one can delete reports
+    // - Any authenticated user can create (userId must match)
+    // - All authenticated users can read
+    // - Citizens can update their own reports
+    // - Police can update status/assignedTo only
+    // - Admin can update any field
+    // - No one can delete
     // ═══════════════════════════════════════════════════════════
     match /reports/{reportId} {
-      // All authenticated users can read reports
       allow read: if isAuthenticated();
 
-      // Authenticated users can create reports; userId must match auth uid
       allow create: if isAuthenticated()
         && request.resource.data.userId == request.auth.uid;
 
-      // Citizens can update their own reports (any field)
-      // Police can update status and assignedTo fields
       allow update: if isAuthenticated() && (
-        // Citizen editing own report
         (isCitizen() && resource.data.userId == request.auth.uid)
         ||
-        // Police updating status/assignedTo
         (isPolice()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'assignedTo']))
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'assignedTo']))
         ||
-        // Admin can update any field
         isAdmin()
       );
 
-      // No one can delete reports
       allow delete: if false;
 
       // ── Chat sub-collection ──
-      // Police and the citizen who created the report can chat
       match /chat/{messageId} {
         allow read: if isAuthenticated();
         allow create: if isAuthenticated()
@@ -113,7 +98,6 @@ service cloud.firestore {
       }
 
       // ── Proofs sub-collection ──
-      // Police can upload action proofs, all authenticated can read
       match /proofs/{proofId} {
         allow read: if isAuthenticated();
         allow create: if isPolice()
@@ -122,23 +106,28 @@ service cloud.firestore {
       }
     }
 
+
     // ═══════════════════════════════════════════════════════════
-    // 🅿️ PARKING COLLECTION - UPDATED FOR CAMERA SYSTEM
-    // - Public access for camera system testing
+    // 🅿️ PARKING COLLECTION
+    // - All authenticated users can read
+    // - Only Police or Admin can write
     // ═══════════════════════════════════════════════════════════
     match /parking/{parkingId} {
-      allow read, write: if true;
+      allow read: if isAuthenticated();
+      allow write: if isPolice() || isAdmin();
     }
+
 
     // ═══════════════════════════════════════════════════════════
     // 🚦 TRAFFIC CAMERAS COLLECTION
-    // - Public read so the camera server can fetch list/live data
-    // - Admin can manage all fields
-    // - Camera server (unauth) can update live count fields only
+    // - Public read (camera server + app users)
+    // - Admin can write all fields
+    // - Unauthenticated camera server can create/update live count fields only
     // ═══════════════════════════════════════════════════════════
     match /traffic-cameras/{cameraId} {
       allow read: if true;
       allow write: if isAdmin();
+
       allow create: if request.auth == null
         && request.resource.data.keys().hasOnly([
           'vehicleCount',
@@ -149,6 +138,7 @@ service cloud.firestore {
           'lastUpdated',
           'cameraSource'
         ]);
+
       allow update: if request.auth == null
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'vehicleCount',
@@ -161,110 +151,155 @@ service cloud.firestore {
         ]);
     }
 
+
+    // ═══════════════════════════════════════════════════════════
+    // 🗺️ MAP MIRROR COLLECTIONS (Admin Dashboard + App)
+    // - Read: any authenticated user
+    // - Write: blocked on client (server-side Cloud Functions only)
+    // ═══════════════════════════════════════════════════════════
+    match /map_traffic/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /map_parking_live/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /map_live_users/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /map_incidents/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /map_parking_spots/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    match /map_traffic_cameras/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+
     // ═══════════════════════════════════════════════════════════
     // 🆘 SOS ALERTS COLLECTION
-    // - Any authenticated user can create an SOS alert
-    // - All authenticated users can read SOS alerts
-    // - Only the creator or police/admin can update
+    // - Any authenticated user can create (userId must match)
+    // - All authenticated users can read
+    // - Creator, Police, or Admin can update
+    // - No one can delete
     // ═══════════════════════════════════════════════════════════
     match /sos_alerts/{alertId} {
       allow read: if isAuthenticated();
+
       allow create: if isAuthenticated()
         && request.resource.data.userId == request.auth.uid;
+
       allow update: if isAuthenticated() && (
         resource.data.userId == request.auth.uid
         || isPolice()
         || isAdmin()
       );
+
       allow delete: if false;
     }
+
 
     // ═══════════════════════════════════════════════════════════
     // 📢 ANNOUNCEMENTS COLLECTION
     // - All authenticated users can read
-    // - Only police/admin can create/update
+    // - Only Police or Admin can create/update/delete
     // ═══════════════════════════════════════════════════════════
     match /announcements/{announcementId} {
       allow read: if isAuthenticated();
       allow write: if isPolice() || isAdmin();
     }
 
+
     // ═══════════════════════════════════════════════════════════
     // 🅿️ PARKING REPORTS COLLECTION
-    // - Any authenticated user can create
+    // - Any authenticated user can create (userId must match)
     // - All authenticated users can read
+    // - Creator, Police, or Admin can update
+    // - No one can delete
     // ═══════════════════════════════════════════════════════════
     match /parking_reports/{reportId} {
       allow read: if isAuthenticated();
+
       allow create: if isAuthenticated()
         && request.resource.data.userId == request.auth.uid;
+
       allow update: if isAuthenticated() && (
         resource.data.userId == request.auth.uid
         || isPolice()
         || isAdmin()
       );
+
       allow delete: if false;
     }
 
+
     // ═══════════════════════════════════════════════════════════
-    // 🚫 PARKING VIOLATIONS COLLECTION (Manual by Police/Admin)
-    // - Police can create violations (officerId must match auth uid)
-    // - Admin can create violations from dashboard workflow
-    // - All authenticated users can read violations
-    // - Police can update violations (status, notes, etc.)
-    // - No one can delete violations
+    // 🚫 PARKING VIOLATIONS COLLECTION (Manual — Police/Admin)
+    // - Police can create (officerId must match auth uid)
+    // - Admin can create (e.g. from dashboard workflow)
+    // - All authenticated users can read
+    // - Police or Admin can update
+    // - No one can delete (audit trail)
     // ═══════════════════════════════════════════════════════════
     match /parking_violations/{violationId} {
-      // All authenticated users can read violations
       allow read: if isAuthenticated();
 
-      // Police/Admin can create violations
-      // Police: officerId must match auth uid
-      // Admin: can create from dashboard even when officerId is system/admin id
       allow create: if (isPolice() && request.resource.data.officerId == request.auth.uid)
         || isAdmin();
 
-      // Police can update violations
-      // Admin can also update violations
       allow update: if isPolice() || isAdmin();
 
-      // No one can delete violations (maintain audit trail)
       allow delete: if false;
     }
 
+
+    // ═══════════════════════════════════════════════════════════
     // 🔔 VIOLATION NOTIFICATIONS AUDIT
-    // - Police/Admin can create delivery logs
-    // - Police/Admin can read for tracking
-    // - No updates/deletes to preserve audit integrity
+    // - Police or Admin can read and create delivery logs
+    // - No updates or deletes (preserve audit integrity)
+    // ═══════════════════════════════════════════════════════════
     match /violation_notifications/{notificationId} {
       allow read: if isPolice() || isAdmin();
       allow create: if isPolice() || isAdmin();
       allow update, delete: if false;
     }
 
+
     // ═══════════════════════════════════════════════════════════
-    // 📹 PARKING CAMERA VIOLATIONS COLLECTION (Auto by Camera)
-    // - Camera system can create violations (public write for automation)
-    // - All authenticated users can read violations
-    // - Police/Admin can update violations (status, notes, review)
-    // - No one can delete violations (maintain audit trail)
+    // 📹 PARKING CAMERA VIOLATIONS COLLECTION (Auto — Camera)
+    // - Public create (unauthenticated camera server)
+    // - All authenticated users can read
+    // - Police or Admin can update (review, status change)
+    // - No one can delete (audit trail)
     // ═══════════════════════════════════════════════════════════
     match /parking-camera-violation/{violationId} {
-      // All authenticated users can read camera violations
       allow read: if isAuthenticated();
-
-      // Public write for camera system automation
-      // Camera server doesn't have authentication
       allow create: if true;
-
-      // Police and Admin can update violations (review, status change)
       allow update: if isPolice() || isAdmin();
-
-      // No one can delete violations (maintain audit trail)
       allow delete: if false;
     }
 
+
+    // ═══════════════════════════════════════════════════════════
     // 🎫 BOOKINGS COLLECTION (Parking Reservations)
+    // - Users can read their own bookings; Police/Admin can read all
+    // - Camera server (unauthenticated) can read CONFIRMED bookings
+    // - Any authenticated user can create (userId must match)
+    // - Creator, Police, or Admin can update
+    // - No one can delete (maintain history)
+    // ═══════════════════════════════════════════════════════════
     match /bookings/{bookingId} {
       allow read: if (
         isAuthenticated() && (
@@ -273,19 +308,45 @@ service cloud.firestore {
           || isAdmin()
         )
       ) || isCameraBookingReadAllowed();
+
       allow create: if isAuthenticated()
         && request.resource.data.userId == request.auth.uid;
+
       allow update: if isAuthenticated() && (
         resource.data.userId == request.auth.uid
         || isPolice()
         || isAdmin()
       );
+
       allow delete: if false;
     }
 
+
+    // ═══════════════════════════════════════════════════════════
+    // 🔔 BOOKING NOTIFICATIONS COLLECTION
+    // - Users can read, create, update (isRead only), and delete
+    //   their own notifications
+    // - Admin can read all notifications
+    // ═══════════════════════════════════════════════════════════
+    match /booking_notifications/{notificationId} {
+      allow read: if (isAuthenticated()
+          && resource.data.userId == request.auth.uid)
+        || isAdmin();
+
+      allow create: if isAuthenticated()
+        && request.resource.data.userId == request.auth.uid;
+
+      allow update: if isAuthenticated()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']);
+
+      allow delete: if isAuthenticated()
+        && resource.data.userId == request.auth.uid;
+    }
+
+
     // ═══════════════════════════════════════════════════════════
     // 🚫 DENY EVERYTHING ELSE BY DEFAULT
-    // Any collection not matched above is blocked
     // ═══════════════════════════════════════════════════════════
     match /{document=**} {
       allow read, write: if false;

@@ -85,6 +85,7 @@ FIREBASE_CONFIG = {
 }
 
 FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_CONFIG['projectId']}/databases/(default)/documents"
+DASHBOARD_API_BASE_URL = os.getenv("DASHBOARD_API_BASE_URL", "http://localhost:3000").rstrip("/")
 firebase_admin_initialized = False
 firestore_admin_db = None
 
@@ -2056,13 +2057,14 @@ def merge_detection_lists(
     return merged
 
 
-def sanitize_detections_for_count(frame: np.ndarray, detections: List[dict]) -> List[dict]:
+def sanitize_detections_for_count(frame: np.ndarray, detections: List[dict], mode: str = "parking") -> List[dict]:
     """Keep only renderable, stable detections so count matches visible boxes."""
     if frame is None or frame.size == 0 or not detections:
         return []
 
     h, w = frame.shape[:2]
     min_area = max(450, int(0.0009 * w * h))
+    mode_norm = str(mode or "parking").lower()
     cleaned: List[dict] = []
 
     for det in detections:
@@ -2086,6 +2088,34 @@ def sanitize_detections_for_count(frame: np.ndarray, detections: List[dict]) -> 
             continue
         if source == "yolo" and conf < 0.25:
             continue
+
+        # Parking-mode false-positive suppression:
+        # vertical structures (pillars/walls) are often misclassified as bus/truck.
+        det_type = str(det.get("type", "car")).lower()
+        aspect_ratio = bw / max(1.0, float(bh))
+        area_ratio = (bw * bh) / max(1.0, float(w * h))
+        if mode_norm == "parking":
+            if det_type in {"bus", "truck"}:
+                # In this setup, genuine heavy vehicles should appear wider than pillars.
+                if aspect_ratio < 0.62:
+                    continue
+                # Require stronger confidence + size for bus/truck in parking scenes.
+                if conf < 0.45 or area_ratio < 0.020:
+                    continue
+            # Also reject very tall/thin boxes regardless of class in parking scenes.
+            if aspect_ratio < 0.36 and area_ratio > 0.010:
+                continue
+        else:
+            # Traffic-mode hard suppression for pillar/wall false positives.
+            # In the user's setup these are repeatedly tagged as bus/truck.
+            if det_type in {"bus", "truck"}:
+                if aspect_ratio < 0.95:
+                    continue
+                if conf < 0.60 or area_ratio < 0.030:
+                    continue
+            # Global tall-thin rejection in traffic mode.
+            if aspect_ratio < 0.40 and area_ratio > 0.008:
+                continue
 
         normalized = dict(det)
         normalized["bbox"] = [x1, y1, x2, y2]
@@ -2852,56 +2882,192 @@ async def upload_violation_image_to_storage(
 
 async def fetch_parking_areas():
     """Fetch parking areas from Firebase"""
-    try:
-        url = f"{FIRESTORE_URL}/parking?key={FIREBASE_CONFIG['apiKey']}"
-        print(f"ðŸ”¥ Fetching from: {url}")
-        
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url)
-            print(f"ðŸ”¥ Response status: {response.status_code}")
-            
-            if response.status_code == 200:
-                data = response.json()
+    def normalize_area(area_id: str, data: dict) -> dict:
+        name = data.get("name") or data.get("address") or data.get("locationName") or area_id
+        total_slots = data.get("totalSlots")
+        if total_slots is None:
+            total_slots = data.get("slots", 20)
+        return {
+            "id": str(area_id),
+            "name": str(name),
+            "totalSlots": int(total_slots or 20),
+            "address": str(data.get("address") or data.get("location") or ""),
+        }
+
+    async def fetch_from_admin_sdk():
+        if not (firebase_admin_initialized and firestore_admin_db is not None):
+            return []
+        try:
+            areas = []
+            for coll_name in ["parking", "parking_spots", "map_parking_spots"]:
+                docs = firestore_admin_db.collection(coll_name).stream()
+                for doc in docs:
+                    data = doc.to_dict() or {}
+                    areas.append(normalize_area(doc.id, data))
+            if areas:
+                print(f"Firebase Admin SDK returned {len(areas)} parking areas")
+            return areas
+        except Exception as e:
+            print(f"Firebase Admin SDK fetch error: {e}")
+            return []
+
+    async def fetch_from_dashboard_api():
+        try:
+            url = f"{DASHBOARD_API_BASE_URL}/api/cameras?type=parking"
+            print(f"Fallback fetch from dashboard API: {url}")
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(url)
+                if response.status_code != 200:
+                    print(f"Dashboard API returned status {response.status_code}")
+                    return []
+
+                payload = response.json()
+                cameras = payload.get("cameras", [])
                 areas = []
+                for cam in cameras:
+                    parking_data = cam.get("parkingData") or {}
+                    area_id = cam.get("firestoreId") or cam.get("id")
+                    if not area_id:
+                        continue
+
+                    total_slots = parking_data.get("totalSlots")
+                    if total_slots is None:
+                        total_slots = cam.get("totalSlots", 20)
+
+                    areas.append({
+                        "id": str(area_id),
+                        "name": cam.get("name") or cam.get("address") or str(area_id),
+                        "totalSlots": int(total_slots or 20),
+                        "address": parking_data.get("address") or cam.get("address") or "",
+                    })
+
+                print(f"Dashboard API returned {len(areas)} parking areas")
+                return areas
+        except Exception as e:
+            print(f"Dashboard API fallback error: {e}")
+            return []
+
+    async def fetch_from_realtime_db():
+        try:
+            url = f"{FIREBASE_CONFIG['databaseURL'].rstrip('/')}/parking_live.json"
+            print(f"Fallback fetch from Realtime DB: {url}")
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(url)
+                if response.status_code != 200:
+                    print(f"Realtime DB returned status {response.status_code}")
+                    return []
+
+                payload = response.json() or {}
+                if not isinstance(payload, dict):
+                    return []
+
+                areas = []
+                for area_id, data in payload.items():
+                    if not isinstance(data, dict):
+                        continue
+                    areas.append(normalize_area(str(area_id), data))
+
+                print(f"Realtime DB returned {len(areas)} parking areas")
+                return areas
+        except Exception as e:
+            print(f"Realtime DB fallback error: {e}")
+            return []
+
+    admin_areas = await fetch_from_admin_sdk()
+    if admin_areas:
+        return admin_areas
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            rest_areas = []
+            for coll_name in ["parking", "parking_spots", "map_parking_spots"]:
+                url = f"{FIRESTORE_URL}/{coll_name}?key={FIREBASE_CONFIG['apiKey']}"
+                print(f"ðŸ”¥ Fetching from: {url}")
+                response = await client.get(url)
+                print(f"ðŸ”¥ Response status: {response.status_code}")
+
+                if response.status_code != 200:
+                    print(f"âŒ Firebase returned status {response.status_code}")
+                    print(f"Response: {response.text[:200]}")
+                    continue
+
+                data = response.json()
                 documents = data.get("documents", [])
-                print(f"ðŸ”¥ Found {len(documents)} documents")
-                
+                print(f"ðŸ”¥ Found {len(documents)} documents in {coll_name}")
+
                 for doc in documents:
                     doc_id = doc["name"].split("/")[-1]
                     fields = doc.get("fields", {})
-                    
+
                     def get_val(f):
                         if not f:
                             return None
                         return f.get("stringValue") or f.get("integerValue") or f.get("booleanValue")
-                    
-                    area = {
-                        "id": doc_id,
-                        "name": get_val(fields.get("name")) or get_val(fields.get("address")) or doc_id,
-                        "totalSlots": int(get_val(fields.get("totalSlots")) or 20),
-                        "address": get_val(fields.get("address")) or ""
-                    }
-                    areas.append(area)
-                    print(f"  âœ“ {area['name']} ({area['totalSlots']} slots)")
-                
-                return areas
-            else:
-                print(f"âŒ Firebase returned status {response.status_code}")
-                print(f"Response: {response.text[:200]}")
+
+                    rest_areas.append(normalize_area(doc_id, {
+                        "name": get_val(fields.get("name")),
+                        "address": get_val(fields.get("address")),
+                        "locationName": get_val(fields.get("locationName")),
+                        "location": get_val(fields.get("location")),
+                        "totalSlots": get_val(fields.get("totalSlots")),
+                        "slots": get_val(fields.get("slots")),
+                    }))
+
+            if rest_areas:
+                return rest_areas
+
+            print("Parking REST returned empty list, trying dashboard fallback")
     except Exception as e:
         print(f"âŒ Firebase fetch error: {e}")
         import traceback
         traceback.print_exc()
-    
-    return []
+
+    realtime_areas = await fetch_from_realtime_db()
+    if realtime_areas:
+        return realtime_areas
+
+    # Final fallback when direct Firebase access fails (apiKey restrictions, etc).
+    return await fetch_from_dashboard_api()
 
 
 async def fetch_traffic_cameras():
     """Fetch traffic cameras from Firebase"""
+    async def fetch_from_dashboard_api():
+        try:
+            url = f"{DASHBOARD_API_BASE_URL}/api/cameras?type=traffic"
+            print(f"Fallback fetch from dashboard API: {url}")
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.get(url)
+                if response.status_code != 200:
+                    print(f"Dashboard API returned status {response.status_code}")
+                    return []
+
+                payload = response.json()
+                cameras = []
+                for cam in payload.get("cameras", []):
+                    cam_id = cam.get("id")
+                    if not cam_id:
+                        continue
+
+                    cameras.append({
+                        "id": str(cam_id),
+                        "name": cam.get("name") or "Camera",
+                        "location": cam.get("locationName") or cam.get("address") or "",
+                        "countedVehicles": int(cam.get("countedVehicles") or cam.get("vehicleCount") or 0),
+                    })
+
+                print(f"Dashboard API returned {len(cameras)} traffic cameras")
+                return cameras
+        except Exception as e:
+            print(f"Dashboard API fallback error: {e}")
+            return []
+
     try:
         url = f"{FIRESTORE_URL}/traffic-cameras?key={FIREBASE_CONFIG['apiKey']}"
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url)
+            if response.status_code != 200:
+                print(f"Traffic Firebase returned status {response.status_code}: {response.text[:200]}")
             
             if response.status_code == 200:
                 data = response.json()
@@ -2927,12 +3093,15 @@ async def fetch_traffic_cameras():
                             or 0
                         ),
                     })
-                
-                return cameras
+
+                if cameras:
+                    return cameras
+
+                print("Traffic REST returned empty list, trying dashboard fallback")
     except Exception as e:
         print(f"Firebase fetch error: {e}")
-    
-    return []
+
+    return await fetch_from_dashboard_api()
 
 
 async def _prime_booking_sync_for_camera(camera_id: str, target_id: str):
@@ -4311,7 +4480,7 @@ async def process_webcam_frames():
                                 })
                             anpr_detections.append(det)
 
-                        yolo_detections = sanitize_detections_for_count(frame, parking_ai.detect_vehicles(frame_for_detection))
+                        yolo_detections = sanitize_detections_for_count(frame, parking_ai.detect_vehicles(frame_for_detection), mode=mode)
                         for yolo_det in yolo_detections:
                             yolo_det["source"] = "yolo"
                             yolo_det["color"] = "#00FF00"
@@ -4424,7 +4593,7 @@ async def process_webcam_frames():
 
                         visible_detections = anpr_detections + recovered_yolo
 
-                    visible_detections = sanitize_detections_for_count(frame, visible_detections)
+                    visible_detections = sanitize_detections_for_count(frame, visible_detections, mode=mode)
 
                     # Parking mode uses count-only realtime updates. Booking checks and OCR plate loops are disabled.
 
@@ -4546,7 +4715,7 @@ async def process_webcam_frames():
                 else:
                     # ==================== FALLBACK: NO ANPR (Original parking detection) ====================
                     detections = parking_ai.detect_vehicles(frame_for_detection)
-                    detections = sanitize_detections_for_count(frame, detections)
+                    detections = sanitize_detections_for_count(frame, detections, mode=mode)
                     
                     occupied_slots = 0
                     vehicle_counts = {"car": 0, "motorcycle": 0, "bicycle": 0, "bus": 0, "truck": 0}
