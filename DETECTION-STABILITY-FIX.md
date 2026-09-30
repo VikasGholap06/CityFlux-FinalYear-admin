@@ -168,12 +168,12 @@ Result: ✅ Violation cleared
 ✅ Detection: 6 vehicles
 📊 Detection history: [1, 0, 1] → Stable over: True
 
-🚨 [Solapur Central] VIOLATION STARTED! Over by 1 vehicle
+🚨 [Chhatrapati Sambhajinagar Central] VIOLATION STARTED! Over by 1 vehicle
    Grace period: 10s | Next capture in: 120s
 
-⏰ [Solapur Central] 5 seconds remaining!
+⏰ [Chhatrapati Sambhajinagar Central] 5 seconds remaining!
 
-📸 [Solapur Central] CAPTURING VIOLATION! Over by 1 vehicle
+📸 [Chhatrapati Sambhajinagar Central] CAPTURING VIOLATION! Over by 1 vehicle
 📤 Saving to Firebase...
 ✅ VIOLATION SAVED TO FIREBASE!
 ✅ Violation #1 saved!

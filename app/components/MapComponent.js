@@ -4,7 +4,7 @@ import { collection, onSnapshot } from "firebase/firestore";
 import { db } from "../../services/firebase";
 import dummyLiveUsers from "../data/dummyLiveUsers.json";
 
-const SOLAPUR_CENTER = { lat: 17.6599, lng: 75.9064 };
+const CHHATRAPATI_SAMBHAJINAGAR_CENTER = { lat: 17.6599, lng: 75.9064 };
 
 export default function MapComponent() {
   const [reports, setReports] = useState([]);
@@ -87,7 +87,7 @@ export default function MapComponent() {
         if (!isMounted || !mapContainerRef.current) return;
 
         mapRef.current = new window.google.maps.Map(mapContainerRef.current, {
-          center: SOLAPUR_CENTER,
+          center: CHHATRAPATI_SAMBHAJINAGAR_CENTER,
           zoom: 13,
           mapTypeControl: false,
           streetViewControl: false,
@@ -238,10 +238,10 @@ export default function MapComponent() {
 
     if (!hasMarkers) {
       const marker = new window.google.maps.Marker({
-        position: SOLAPUR_CENTER,
+        position: CHHATRAPATI_SAMBHAJINAGAR_CENTER,
         map: mapRef.current,
-        title: "Solapur Center",
-        label: { text: "S", color: "#ffffff", fontWeight: "700" },
+        title: "Chhatrapati Sambhajinagar Center",
+        label: { text: "C", color: "#ffffff", fontWeight: "700" },
         icon: {
           path: window.google.maps.SymbolPath.CIRCLE,
           fillColor: "#2563eb",
@@ -252,7 +252,7 @@ export default function MapComponent() {
         },
       });
       nextMarkers.push(marker);
-      bounds.extend(SOLAPUR_CENTER);
+      bounds.extend(CHHATRAPATI_SAMBHAJINAGAR_CENTER);
       hasMarkers = true;
     }
 

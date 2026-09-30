@@ -155,10 +155,10 @@ Check if parking is over capacity and handle violations.
 ```
 📹 Parking stream active
 ✅ Detection: 8 vehicles, -3 available (160% occupancy)
-⚠️ [Solapur Central Parking] Over capacity by 3! Starting 30s grace period...
-⏰ [Solapur Central Parking] 15 seconds remaining to clear violation!
-🚨 [Solapur Central Parking] VIOLATION CAPTURED! Over by 3 vehicles
-✅ Violation saved to Firebase: Solapur Central Parking (3 over)
+⚠️ [Chhatrapati Sambhajinagar Central Parking] Over capacity by 3! Starting 30s grace period...
+⏰ [Chhatrapati Sambhajinagar Central Parking] 15 seconds remaining to clear violation!
+🚨 [Chhatrapati Sambhajinagar Central Parking] VIOLATION CAPTURED! Over by 3 vehicles
+✅ Violation saved to Firebase: Chhatrapati Sambhajinagar Central Parking (3 over)
 ```
 
 ### Activity Log in Webcam Panel:

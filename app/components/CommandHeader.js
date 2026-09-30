@@ -9,7 +9,7 @@ export default function CommandHeader(){
       <div className="flex justify-between items-center">
 
         <h1 className="text-2xl font-bold">
-          Solapur Municipal Corporation • Command Center
+          Chhatrapati Sambhajinagar Municipal Corporation • Command Center
         </h1>
 
         <div className="flex gap-6 text-sm">

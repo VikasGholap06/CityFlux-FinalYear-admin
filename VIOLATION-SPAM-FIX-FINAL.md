@@ -136,12 +136,12 @@ When vehicles finally leave:
 ```bash
 📹 Parking stream active
 
-🚨 [Solapur Central] VIOLATION STARTED! Over by 1 vehicle
+🚨 [Chhatrapati Sambhajinagar Central] VIOLATION STARTED! Over by 1 vehicle
    Grace period: 10 seconds | Next capture allowed in: 120s
 
-⏰ [Solapur Central] 5 seconds remaining!
+⏰ [Chhatrapati Sambhajinagar Central] 5 seconds remaining!
 
-📸 [Solapur Central] CAPTURING VIOLATION! Over by 1 vehicle
+📸 [Chhatrapati Sambhajinagar Central] CAPTURING VIOLATION! Over by 1 vehicle
 📤 Saving violation to Firebase...
    URL: https://firestore.googleapis.com/...
    Data: vehicle_count=6, over_count=1
@@ -150,16 +150,16 @@ When vehicles finally leave:
 ✅ Violation #1 saved!
    Next capture allowed in: 120 seconds
 
-⏳ [Solapur Central] Still over capacity. Next capture in 70s
-⏳ [Solapur Central] Still over capacity. Next capture in 10s
+⏳ [Chhatrapati Sambhajinagar Central] Still over capacity. Next capture in 70s
+⏳ [Chhatrapati Sambhajinagar Central] Still over capacity. Next capture in 10s
 
-📸 [Solapur Central] CAPTURING VIOLATION! Over by 1 vehicle
+📸 [Chhatrapati Sambhajinagar Central] CAPTURING VIOLATION! Over by 1 vehicle
 📤 Saving violation to Firebase...
 ✅ VIOLATION SAVED TO FIREBASE!
 ✅ Violation #2 saved!
    Next capture allowed in: 120 seconds
 
-✅ [Solapur Central] VIOLATION CLEARED - Back within capacity!
+✅ [Chhatrapati Sambhajinagar Central] VIOLATION CLEARED - Back within capacity!
 ```
 
 **NO MORE SPAM!** ✅

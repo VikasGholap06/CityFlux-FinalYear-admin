@@ -1,6 +1,6 @@
 """
 CityFlux - Next Level Real-Time Parking Surveillance System v3.0
-Solapur Municipal Corporation
+Chhatrapati Sambhajinagar Municipal Corporation
 
 FEATURES:
 =========

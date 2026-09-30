@@ -1,7 +1,7 @@
 @echo off
 echo ========================================
 echo CityFlux ANPR System - Dependency Setup
-echo Solapur Municipal Corporation
+echo Chhatrapati Sambhajinagar Municipal Corporation
 echo ========================================
 echo.
 

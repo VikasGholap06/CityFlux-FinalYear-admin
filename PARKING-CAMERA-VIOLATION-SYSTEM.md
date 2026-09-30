@@ -127,8 +127,8 @@ cv2.putText(evidence_frame, timestamp_text, (20, 70), ...)
 {
   "type": "parking_violation",
   "camera_id": "webcam_device_0",
-  "parking_id": "solapur-central-parking",
-  "parking_name": "Solapur Central Parking",
+  "parking_id": "chhatrapati-sambhajinagar-central-parking",
+  "parking_name": "Chhatrapati Sambhajinagar Central Parking",
   "vehicle_count": 25,          // Total vehicles detected
   "total_slots": 20,            // Available parking slots
   "over_count": 5,              // 🚨 How many over capacity
@@ -355,7 +355,7 @@ GET /api/violations?limit=50
   "violations": [
     {
       "id": "abc123",
-      "parking_name": "Solapur Central Parking",
+      "parking_name": "Chhatrapati Sambhajinagar Central Parking",
       "vehicle_count": 25,
       "total_slots": 20,
       "over_count": 5,

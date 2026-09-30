@@ -60,7 +60,7 @@ export default function Sidebar() {
         </div>
 
         <h1 className="text-base font-extrabold text-center tracking-wide" style={{color: '#FF9933', textShadow: '1px 1px 3px rgba(0,0,0,0.5)'}}>
-          सोलापूर महानगरपालिका
+          छत्रपती संभाजीनगर महानगरपालिका
         </h1>
         <div className="flex items-center gap-2 mt-3 px-4 py-1.5 bg-white/10 rounded-full border border-white/20">
           <Shield className="w-3 h-3 text-white" />

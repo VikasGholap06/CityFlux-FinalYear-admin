@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, MapPin, Search, X } from "lucide-react";
 
-const SOLAPUR_CENTER = { lat: 17.6599, lng: 75.9064 };
+const CHHATRAPATI_SAMBHAJINAGAR_CENTER = { lat: 17.6599, lng: 75.9064 };
 
 function loadGoogleMapsScript(apiKey) {
   if (window.google && window.google.maps) return Promise.resolve();
@@ -72,7 +72,7 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
   const markerRef = useRef(null);
   const geocoderRef = useRef(null);
   const searchRef = useRef(null);
-  const initialCenterRef = useRef(initialPositionRef.current || SOLAPUR_CENTER);
+  const initialCenterRef = useRef(initialPositionRef.current || CHHATRAPATI_SAMBHAJINAGAR_CENTER);
   const onLocationSelectRef = useRef(onLocationSelect);
 
   useEffect(() => {
@@ -177,7 +177,7 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
 
     setLoading(true);
     try {
-      const biasedResults = await geocodeAddress(geocoderRef.current, `${query}, Solapur, Maharashtra, India`);
+      const biasedResults = await geocodeAddress(geocoderRef.current, `${query}, Chhatrapati Sambhajinagar, Maharashtra, India`);
       const fallbackResults = biasedResults.length > 0
         ? biasedResults
         : await geocodeAddress(geocoderRef.current, query);

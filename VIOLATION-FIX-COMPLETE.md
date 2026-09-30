@@ -167,18 +167,18 @@ tracker["warning_sent"] = False
 ### **Expected Terminal Output:**
 ```bash
 📹 Parking stream active
-⚠️ [Solapur Central] Over capacity by 3! Starting 10s grace period...
-⏰ [Solapur Central] 5 seconds remaining to clear violation!
-🚨 [Solapur Central] VIOLATION CAPTURED! Over by 3 vehicles
-✅ Violation saved to Firebase: Solapur Central (3 over)
+⚠️ [Chhatrapati Sambhajinagar Central] Over capacity by 3! Starting 10s grace period...
+⏰ [Chhatrapati Sambhajinagar Central] 5 seconds remaining to clear violation!
+🚨 [Chhatrapati Sambhajinagar Central] VIOLATION CAPTURED! Over by 3 vehicles
+✅ Violation saved to Firebase: Chhatrapati Sambhajinagar Central (3 over)
 
-⏰ [Solapur Central] 5 seconds remaining to clear violation!
-🚨 [Solapur Central] VIOLATION CAPTURED! Over by 3 vehicles
-✅ Violation saved to Firebase: Solapur Central (3 over)
+⏰ [Chhatrapati Sambhajinagar Central] 5 seconds remaining to clear violation!
+🚨 [Chhatrapati Sambhajinagar Central] VIOLATION CAPTURED! Over by 3 vehicles
+✅ Violation saved to Firebase: Chhatrapati Sambhajinagar Central (3 over)
 
-⏰ [Solapur Central] 5 seconds remaining to clear violation!
-🚨 [Solapur Central] VIOLATION CAPTURED! Over by 3 vehicles
-✅ Violation saved to Firebase: Solapur Central (3 over)
+⏰ [Chhatrapati Sambhajinagar Central] 5 seconds remaining to clear violation!
+🚨 [Chhatrapati Sambhajinagar Central] VIOLATION CAPTURED! Over by 3 vehicles
+✅ Violation saved to Firebase: Chhatrapati Sambhajinagar Central (3 over)
 ```
 
 **Pattern:** Capture every 10 seconds! ✅

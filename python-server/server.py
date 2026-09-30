@@ -1315,7 +1315,7 @@ class ParkingAI:
                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
         
         # Location
-        cv2.putText(overlay, "📍 Solapur", (20, 58), 
+        cv2.putText(overlay, "📍 Chhatrapati Sambhajinagar", (20, 58), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         
         # ==================== STATS PANEL (Right Side) ====================
@@ -1441,7 +1441,7 @@ class ParkingAI:
         overlay[h-40:h] = cv2.addWeighted(overlay[h-40:h], 0.3, bottom_bar, 0.7, 0)
         
         # Bottom info
-        cv2.putText(overlay, "🏛️ Solapur Municipal Corporation", (15, h - 15), 
+        cv2.putText(overlay, "🏛️ Chhatrapati Sambhajinagar Municipal Corporation", (15, h - 15), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         cv2.putText(overlay, "CityFlux AI v3.0", (w - 130, h - 15), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
@@ -4301,7 +4301,7 @@ def generate_ssl_cert():
         subject = issuer = x509.Name([
             x509.NameAttribute(NameOID.COUNTRY_NAME, "IN"),
             x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, "Maharashtra"),
-            x509.NameAttribute(NameOID.LOCALITY_NAME, "Solapur"),
+            x509.NameAttribute(NameOID.LOCALITY_NAME, "Chhatrapati Sambhajinagar"),
             x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CityFlux"),
             x509.NameAttribute(NameOID.COMMON_NAME, ip),
         ])

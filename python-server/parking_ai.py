@@ -1,6 +1,6 @@
 """
 CityFlux - Next Level Parking AI Detection System v3.0
-Solapur Municipal Corporation
+Chhatrapati Sambhajinagar Municipal Corporation
 
 Features:
 - YOLOv8 based accurate vehicle detection

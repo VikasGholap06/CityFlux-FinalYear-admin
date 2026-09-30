@@ -262,7 +262,7 @@ class TrackedVehicle:
 1. **UFPR-ALPR** (Adapted) - 4,500 images
 2. **Indian Vehicle Dataset (IVD)** - Custom collection
 3. **OpenALPR Benchmarks** - Mixed plates
-4. **Self-collected** - Solapur local plates (RECOMMENDED)
+4. **Self-collected** - Chhatrapati Sambhajinagar local plates (RECOMMENDED)
 
 ### Data Augmentation:
 

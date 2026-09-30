@@ -214,7 +214,7 @@ The marked evidence photo is stored as:
 ⏰ Grace period started (60s remaining)
 ⏰ WARNING: Evidence will be captured in 30 seconds!
 🚨 Capturing violation evidence with red markers...
-✅ Violation saved to Firebase: Solapur Central Parking (3 over)
+✅ Violation saved to Firebase: Chhatrapati Sambhajinagar Central Parking (3 over)
 ```
 
 ## Summary

@@ -1,7 +1,7 @@
 # 🏛️ CityFlux Admin - Smart City Command Center
 
-**सोलापूर महानगरपालिका**  
-*Solapur Municipal Corporation*
+**छत्रपती संभाजीनगर महानगरपालिका**  
+*Chhatrapati Sambhajinagar Municipal Corporation*
 
 A comprehensive Smart City Management System for real-time monitoring, citizen complaint management, traffic monitoring, parking management, and AI-powered assistance.
 
@@ -686,20 +686,20 @@ npm run setup    # Setup project
 ## 📞 Support
 
 **Email:** support@cityflux.com  
-**Office:** Solapur Municipal Corporation  
-**Address:** Solapur, Maharashtra
+**Office:** Chhatrapati Sambhajinagar Municipal Corporation  
+**Address:** Chhatrapati Sambhajinagar, Maharashtra
 
 ---
 
 ## 🙏 Acknowledgments
 
 - Maharashtra State Government
-- Solapur Municipal Corporation
+- Chhatrapati Sambhajinagar Municipal Corporation
 - Smart Cities Mission, Government of India
 - Open source contributors
 
 ---
 
-**Made with ❤️ for Smart Solapur**
+**Made with ❤️ for Smart Chhatrapati Sambhajinagar**
 
-*सोलापूर महानगरपालिका* 🇮🇳
+*छत्रपती संभाजीनगर महानगरपालिका* 🇮🇳

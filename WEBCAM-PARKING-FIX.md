@@ -108,7 +108,7 @@ curl http://localhost:8001/api/parking-areas
       "id": "abc123",
       "name": "MG Road Parking",
       "totalSlots": 20,
-      "address": "MG Road, Solapur"
+      "address": "MG Road, Chhatrapati Sambhajinagar"
     }
   ],
   "count": 1

@@ -1,5 +1,5 @@
 """
-CityFlux - Solapur Municipal Corporation
+CityFlux - Chhatrapati Sambhajinagar Municipal Corporation
 Real-Time Camera & AI Parking Detection System v3.0
 
 Features:
@@ -469,7 +469,7 @@ async def root():
     return {
         "service": "CityFlux Real-Time Camera Server",
         "version": "2.0.0",
-        "city": "Solapur Municipal Corporation",
+        "city": "Chhatrapati Sambhajinagar Municipal Corporation",
         "status": "running",
         "firebase_connected": firebase_initialized,
         "parking_lots": len(parking_lots),

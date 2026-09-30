@@ -2,7 +2,7 @@
 🚗 CityFlux Production ANPR Engine v1.0
 ========================================
 Automatic Number Plate Recognition for Indian Vehicles
-Solapur Municipal Corporation - Smart Traffic & Parking System
+Chhatrapati Sambhajinagar Municipal Corporation - Smart Traffic & Parking System
 
 Near 100% Accuracy ANPR Pipeline:
 1. Vehicle Detection (YOLOv8)

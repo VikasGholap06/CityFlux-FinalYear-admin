@@ -15,7 +15,7 @@
 
 3. **Start Camera:**
    - Select your webcam from dropdown
-   - Choose parking area (e.g., "Solapur Central Parking")
+   - Choose parking area (e.g., "Chhatrapati Sambhajinagar Central Parking")
    - Click "Start Parking Mode"
 
 4. **Watch the Magic! ✨**
@@ -127,7 +127,7 @@ Open browser console (F12) and look for:
 ### Check Server Terminal:
 Should see:
 ```
-📺 Stream started for parking mode: solapur-central-parking
+📺 Stream started for parking mode: chhatrapati-sambhajinagar-central-parking
 📹 Parking stream active
 ✅ Detection: 5 vehicles, 15 available (25% occupancy)
 ```
