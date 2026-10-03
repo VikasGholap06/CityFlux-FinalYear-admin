@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Loader2, MapPin, Search, X } from "lucide-react";
 
-const CHHATRAPATI_SAMBHAJINAGAR_CENTER = { lat: 17.6599, lng: 75.9064 };
+const CHHATRAPATI_SAMBHAJINAGAR_CENTER = { lat: 19.8762, lng: 75.3433 };
 
 function loadGoogleMapsScript(apiKey) {
   if (window.google && window.google.maps) return Promise.resolve();
@@ -61,6 +61,12 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
   const [position, setPosition] = useState(
     initialPositionRef.current
   );
+  const [latitudeInput, setLatitudeInput] = useState(
+    initialPositionRef.current ? String(initialPositionRef.current.lat) : ""
+  );
+  const [longitudeInput, setLongitudeInput] = useState(
+    initialPositionRef.current ? String(initialPositionRef.current.lng) : ""
+  );
   const [query, setQuery] = useState("");
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -80,12 +86,25 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
   }, [onLocationSelect]);
 
   useEffect(() => {
-    if (selectedLocation && selectedLocation.length === 2) {
-      setPosition({
-        lat: Number(selectedLocation[0]),
-        lng: Number(selectedLocation[1]),
-      });
-    }
+    if (!selectedLocation || selectedLocation.length !== 2) return;
+
+    const lat = Number(selectedLocation[0]);
+    const lng = Number(selectedLocation[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+    setPosition((currentPosition) => {
+      if (
+        currentPosition &&
+        currentPosition.lat === lat &&
+        currentPosition.lng === lng
+      ) {
+        return currentPosition;
+      }
+
+      return { lat, lng };
+    });
+    setLatitudeInput(String(lat));
+    setLongitudeInput(String(lng));
   }, [selectedLocation]);
 
   useEffect(() => {
@@ -108,6 +127,7 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
           mapTypeControl: false,
           streetViewControl: false,
           fullscreenControl: true,
+          gestureHandling: "greedy",
         });
 
         mapRef.current = map;
@@ -118,10 +138,8 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
           const lng = event.latLng?.lng();
           if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
 
-          const next = { lat, lng };
-          setPosition(next);
+          updatePosition(lat, lng);
           setResults([]);
-          onLocationSelectRef.current(lat, lng);
         });
 
         setMapReady(true);
@@ -150,6 +168,14 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
         map: mapRef.current,
         position,
         title: "Selected location",
+        draggable: true,
+      });
+      markerRef.current.addListener("dragend", (event) => {
+        const lat = event.latLng?.lat();
+        const lng = event.latLng?.lng();
+        if (Number.isFinite(lat) && Number.isFinite(lng)) {
+          updatePosition(lat, lng);
+        }
       });
     } else {
       markerRef.current.setPosition(position);
@@ -190,15 +216,54 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
     }
   };
 
+  const updatePosition = (lat, lng) => {
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return;
+    }
+
+    setPosition({ lat, lng });
+    setLatitudeInput(String(lat));
+    setLongitudeInput(String(lng));
+    onLocationSelectRef.current(lat, lng);
+  };
+
+  const handleCoordinateChange = (coordinate, value) => {
+    if (coordinate === "lat") {
+      setLatitudeInput(value);
+    } else {
+      setLongitudeInput(value);
+    }
+
+    const lat = Number(coordinate === "lat" ? value : latitudeInput);
+    const lng = Number(coordinate === "lng" ? value : longitudeInput);
+    if (
+      value.trim() &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180
+    ) {
+      updatePosition(lat, lng);
+    }
+  };
+
   const handleSelectResult = (result) => {
     const lat = Number(result.location.lat);
     const lng = Number(result.location.lng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
 
-    setPosition({ lat, lng });
+    updatePosition(lat, lng);
     setQuery(result.primaryText);
     setResults([]);
-    onLocationSelect(lat, lng);
   };
 
   return (
@@ -276,18 +341,38 @@ export default function GoogleLocationPicker({ onLocationSelect, selectedLocatio
         />
       )}
 
+      <div className="grid grid-cols-2 gap-2">
+        <label className="text-xs font-medium text-gray-600">
+          Latitude
+          <input
+            type="number"
+            step="any"
+            min="-90"
+            max="90"
+            value={latitudeInput}
+            onChange={(event) => handleCoordinateChange("lat", event.target.value)}
+            placeholder="e.g. 19.8762"
+            className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 font-mono text-sm text-gray-800 focus:border-blue-500 focus:ring-2 focus:ring-blue-500 outline-none"
+          />
+        </label>
+        <label className="text-xs font-medium text-gray-600">
+          Longitude
+          <input
+            type="number"
+            step="any"
+            min="-180"
+            max="180"
+            value={longitudeInput}
+            onChange={(event) => handleCoordinateChange("lng", event.target.value)}
+            placeholder="e.g. 75.3433"
+            className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 font-mono text-sm text-gray-800 focus:border-blue-500 focus:ring-2 focus:ring-blue-500 outline-none"
+          />
+        </label>
+      </div>
+
       {position && (
-        <div className="bg-white/95 backdrop-blur-sm p-2 rounded-lg shadow text-sm">
-          <div className="flex items-center justify-between">
-            <div>
-              <span className="text-gray-500">Lat:</span>{" "}
-              <span className="font-mono font-semibold text-gray-800">{position.lat.toFixed(6)}</span>
-            </div>
-            <div>
-              <span className="text-gray-500">Lng:</span>{" "}
-              <span className="font-mono font-semibold text-gray-800">{position.lng.toFixed(6)}</span>
-            </div>
-          </div>
+        <div className="bg-blue-50 p-2 rounded-lg text-xs text-blue-700 text-center">
+          Drag the marker or enter coordinates to move the map
         </div>
       )}
 
